@@ -41,6 +41,8 @@ public class JniBridgeJava {
 
     public static native void nativeClearParam(String id);
 
+    public static native void nativeSetTracePath(String path);
+
     // Java -----------------------------------------------------------------
 
     public static void SetContext(Context context) {
@@ -72,6 +74,10 @@ public class JniBridgeJava {
             }
         }
     }
+
+    /** 네이티브 쪽 진단 메시지를 모아 화면에 표시한다 (크래시 원인 파악용). */
+    public static final java.util.List<String> DIAG = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    public static void ReportDiag(String msg) { DIAG.add(msg); }
 
     public static void MoveTaskToBack() {
         activityInstance.moveTaskToBack(true);

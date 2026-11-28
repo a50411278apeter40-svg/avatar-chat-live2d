@@ -18,6 +18,7 @@ static JavaVM* g_JVM; // JavaVM is valid for all threads, so just save it global
 static jclass  g_JniBridgeJavaClass;
 static jmethodID g_LoadFileMethodId;
 static jmethodID g_MoveTaskToBackMethodId;
+static jmethodID g_ReportDiagMethodId;
 
 JNIEnv* GetEnv()
 {
@@ -41,6 +42,7 @@ jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved)
     g_JniBridgeJavaClass = reinterpret_cast<jclass>(env->NewGlobalRef(clazz));
     g_LoadFileMethodId = env->GetStaticMethodID(g_JniBridgeJavaClass, "LoadFile", "(Ljava/lang/String;)[B");
     g_MoveTaskToBackMethodId = env->GetStaticMethodID(g_JniBridgeJavaClass, "MoveTaskToBack", "()V");
+    g_ReportDiagMethodId = env->GetStaticMethodID(g_JniBridgeJavaClass, "ReportDiag", "(Ljava/lang/String;)V");
 
     return JNI_VERSION_1_6;
 }
@@ -72,6 +74,27 @@ char* JniBridgeC::LoadFileAsBytesFromJava(const char* filePath, unsigned int* ou
     return buffer;
 }
 
+#include <cstdio>
+#include <unistd.h>
+static char g_TracePath[512] = {0};
+void JniBridgeC::Trace(const char* step)
+{
+    if (!g_TracePath[0]) return;
+    FILE* f = fopen(g_TracePath, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", step);
+    fflush(f); fsync(fileno(f)); fclose(f);
+}
+
+void JniBridgeC::ReportDiag(const char* msg)
+{
+    JNIEnv *env = GetEnv();
+    if (!env || !g_ReportDiagMethodId) return;
+    jstring js = env->NewStringUTF(msg);
+    env->CallStaticVoidMethod(g_JniBridgeJavaClass, g_ReportDiagMethodId, js);
+    env->DeleteLocalRef(js);
+}
+
 void JniBridgeC::MoveTaskToBack()
 {
     JNIEnv *env = GetEnv();
@@ -82,6 +105,15 @@ void JniBridgeC::MoveTaskToBack()
 
 extern "C"
 {
+    JNIEXPORT void JNICALL
+    Java_com_live2d_demo_JniBridgeJava_nativeSetTracePath(JNIEnv *env, jclass type, jstring path)
+    {
+        const char* p = env->GetStringUTFChars(path, nullptr);
+        snprintf(g_TracePath, sizeof(g_TracePath), "%s", p);
+        env->ReleaseStringUTFChars(path, p);
+        FILE* f = fopen(g_TracePath, "w"); if (f) fclose(f);   // 새 실행마다 초기화
+    }
+
     JNIEXPORT void JNICALL
     Java_com_live2d_demo_JniBridgeJava_nativeOnStart(JNIEnv *env, jclass type)
     {

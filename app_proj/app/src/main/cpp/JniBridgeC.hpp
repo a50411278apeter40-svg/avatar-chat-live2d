@@ -22,4 +22,6 @@ public:
     * @brief アプリをバックグラウンドに移動
     */
     static void MoveTaskToBack();
+    static void ReportDiag(const char* msg);
+    static void Trace(const char* step);   ///< 크래시 지점 추적용(파일에 즉시 기록)
 };

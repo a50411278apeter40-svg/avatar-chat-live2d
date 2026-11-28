@@ -6,6 +6,7 @@
  */
 
 #include "LAppMinimumModel.hpp"
+#include "JniBridgeC.hpp"
 #include <fstream>
 #include <vector>
 #include <CubismModelSettingJson.hpp>
@@ -97,6 +98,14 @@ void LAppMinimumModel::LoadAssets(const std::string & fiileName, const std::func
     // バッファの設定
     buffer = LAppPal::LoadFileAsBytes(MakeAssetPath(fiileName).c_str(), &bufferSize);
 
+    // 파일을 못 읽으면 크래시 대신 진단 메시지를 남기고 건너뛴다
+    if (buffer == nullptr || bufferSize == 0)
+    {
+        LAppPal::PrintLogLn("[DIAG] 파일 로드 실패: %s", MakeAssetPath(fiileName).c_str());
+        JniBridgeC::ReportDiag(("파일 로드 실패: " + MakeAssetPath(fiileName)).c_str());
+        return;
+    }
+
     // コールバック関数の呼び出し
     afterLoadCallback(buffer, bufferSize);
 
@@ -110,11 +119,14 @@ void LAppMinimumModel::SetupModel()
     _updating = true;
     _initialized = false;
 
+    JniBridgeC::Trace("1.SetupModel 시작: model3.json 로드");
     // モデルの設定データをJsonファイルから読み込み
     LoadAssets(_modelDirName + ".model3.json", [=](Csm::csmByte* buffer, Csm::csmSizeInt bufferSize) { _modelJson = new Csm::CubismModelSettingJson(buffer, bufferSize); });
+    JniBridgeC::Trace("2.moc3 로드");
     // モデルの設定データからモデルデータを読み込み
     LoadAssets(_modelJson->GetModelFileName(), [=](Csm::csmByte* buffer, Csm::csmSizeInt bufferSize) { LoadModel(buffer, bufferSize); });
 
+    JniBridgeC::Trace("3.표정 로드");
     // 表情データの読み込み
     for (auto expressionIndex = 0; expressionIndex < _modelJson->GetExpressionCount(); ++expressionIndex)
     {
@@ -149,6 +161,7 @@ void LAppMinimumModel::SetupModel()
         _updateScheduler.AddUpdatableList(pose);
     }
 
+    JniBridgeC::Trace("4.물리 로드");
     // 物理演算データの読み込み
     if (strcmp(_modelJson->GetPhysicsFileName(), "") != 0)
     LoadAssets(_modelJson->GetPhysicsFileName(), [=](Csm::csmByte* buffer, Csm::csmSizeInt bufferSize) {
@@ -166,6 +179,7 @@ void LAppMinimumModel::SetupModel()
         LoadUserData(buffer, bufferSize);
     });
 
+    JniBridgeC::Trace("5.Look 설정");
     // Look
     {
         _look = CubismLook::Create();
@@ -206,9 +220,11 @@ void LAppMinimumModel::SetupModel()
 
     _motionManager->StopAllMotions();
 
+    JniBridgeC::Trace("6.렌더러 생성");
     // レンダラの作成
     CreateRenderer(LAppMinimumDelegate::GetInstance()->GetWindowWidth(), LAppMinimumDelegate::GetInstance()->GetWindowHeight());
 
+    JniBridgeC::Trace("7.텍스처 설정");
     // テクスチャのセットアップ
     SetupTextures();
 
@@ -441,6 +457,7 @@ void LAppMinimumModel::SetupTextures()
         texturePath = csmString(_currentModelDirectory.c_str()) + texturePath;
 
         LAppTextureManager::TextureInfo* texture = LAppMinimumDelegate::GetInstance()->GetTextureManager()->CreateTextureFromPngFile(texturePath.GetRawString());
+        if (texture == nullptr) { continue; }   // 로드 실패 시 크래시 대신 건너뜀
         const csmInt32 glTextueNumber = texture->id;
 
         //OpenGL

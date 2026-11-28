@@ -17,6 +17,11 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.os.Handler;
+import android.widget.TextView;
+import android.widget.FrameLayout;
+import android.graphics.Color;
+import android.view.Gravity;
+import android.util.Log;
 import android.os.Looper;
 
 public class MainActivity extends Activity {
@@ -24,6 +29,25 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 크래시 원인 기록: 미처리 예외를 파일에 저장하고 다음 실행 때 화면에 띄운다
+        final java.io.File crashFile = new java.io.File(getFilesDir(), "last_crash.txt");
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    java.io.StringWriter sw = new java.io.StringWriter();
+                    e.printStackTrace(new java.io.PrintWriter(sw));
+                    StringBuilder sb = new StringBuilder("스레드: " + t.getName() + "\n" + sw + "\n진단:\n");
+                    for (String d : JniBridgeJava.DIAG) sb.append(d).append("\n");
+                    java.io.FileWriter fw = new java.io.FileWriter(crashFile); fw.write(sb.toString()); fw.close();
+                } catch (Throwable ignore) {}
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }
+        });
+        final java.io.File traceFile = new java.io.File(getFilesDir(), "native_trace.txt");
+        final java.io.File prevTrace = new java.io.File(getFilesDir(), "native_trace_prev.txt");
+        // 이전 실행의 추적 기록을 보관 (이번 실행이 덮어쓰기 전에)
+        if (traceFile.exists()) { traceFile.renameTo(prevTrace); }
+        JniBridgeJava.nativeSetTracePath(traceFile.getAbsolutePath());
         JniBridgeJava.SetActivityInstance(this);
         JniBridgeJava.SetContext(this);
         glSurfaceView = new GLSurfaceView(this);
@@ -33,6 +57,7 @@ public class MainActivity extends Activity {
         glSurfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
         setContentView(glSurfaceView);
         startDemo();
+        showDiag(crashFile);
 
         // GLSurfaceViewでタッチイベントを処理する
         glSurfaceView.setOnTouchListener(new View.OnTouchListener() {
@@ -104,6 +129,40 @@ public class MainActivity extends Activity {
                 h.postDelayed(this, 16);
             }
         });
+    }
+
+    /** 직전 크래시 기록과 네이티브 진단 메시지를 화면 위에 표시한다. 터치하면 닫힌다. */
+    private void showDiag(final java.io.File crashFile) {
+        final TextView tv = new TextView(this);
+        tv.setTextColor(Color.WHITE); tv.setBackgroundColor(0xCC000000); tv.setTextSize(11f);
+        tv.setPadding(16, 48, 16, 16); tv.setVisibility(View.GONE);
+        addContentView(tv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+        tv.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { v.setVisibility(View.GONE); } });
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.postDelayed(new Runnable() { @Override public void run() {
+            StringBuilder sb = new StringBuilder();
+            try {
+                java.io.File pt = new java.io.File(getFilesDir(), "native_trace_prev.txt");
+                if (pt.exists() && pt.length() > 0) {
+                    java.io.BufferedReader tr = new java.io.BufferedReader(new java.io.FileReader(pt));
+                    String last = null, ln; while ((ln = tr.readLine()) != null) last = ln; tr.close();
+                    sb.append("[이전 실행 마지막 단계] ").append(last).append("\n");
+                }
+            } catch (Throwable ignore) {}
+            try {
+                if (crashFile.exists()) {
+                    java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(crashFile));
+                    String line; sb.append("[직전 크래시]\n");
+                    while ((line = br.readLine()) != null) sb.append(line).append("\n");
+                    br.close(); crashFile.delete();
+                }
+            } catch (Throwable ignore) {}
+            if (!JniBridgeJava.DIAG.isEmpty()) {
+                sb.append("[진단]\n"); for (String d : JniBridgeJava.DIAG) sb.append(d).append("\n");
+            }
+            if (sb.length() > 0) { tv.setText(sb.toString() + "\n(터치하면 닫힘)"); tv.setVisibility(View.VISIBLE); }
+        } }, 2500);
     }
 
     @Override

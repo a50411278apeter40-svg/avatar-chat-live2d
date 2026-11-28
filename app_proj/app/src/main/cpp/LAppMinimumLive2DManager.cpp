@@ -6,6 +6,7 @@
  */
 
 #include "LAppMinimumLive2DManager.hpp"
+#include "JniBridgeC.hpp"
 #include <string>
 #include <GLES2/gl2.h>
 #include <Rendering/CubismRenderer.hpp>
@@ -116,8 +117,12 @@ void LAppMinimumLive2DManager::OnUpdate() const
     // モデル1体描画前コール
     LAppMinimumDelegate::GetInstance()->GetView()->PreModelDraw(*model);
 
+    static bool s_first = true;
+    if (s_first) JniBridgeC::Trace("8.첫 프레임 Update");
     model->Update();
-    model->Draw(projection);///< 参照渡しなのでprojectionは変質する
+    if (s_first) JniBridgeC::Trace("9.첫 프레임 Draw");
+    model->Draw(projection);
+    if (s_first) { JniBridgeC::Trace("10.첫 프레임 완료"); s_first = false; }///< 参照渡しなのでprojectionは変質する
 
     // モデル1体描画前コール
     LAppMinimumDelegate::GetInstance()->GetView()->PostModelDraw(*model);

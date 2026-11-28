@@ -6,6 +6,9 @@
  */
 
 #include "LAppTextureManager.hpp"
+#include "JniBridgeC.hpp"
+#include <vector>
+#include <cstdio>
 #include <iostream>
 #define STBI_NO_STDIO
 #define STBI_ONLY_PNG
@@ -40,6 +43,11 @@ LAppTextureManager::TextureInfo* LAppTextureManager::CreateTextureFromPngFile(st
     unsigned char* address;
 
     address = LAppPal::LoadFileAsBytes(fileName, &size);
+    if (address == nullptr || size == 0)
+    {
+        JniBridgeC::ReportDiag(("텍스처 파일 로드 실패: " + fileName).c_str());
+        return nullptr;
+    }
 
     // png情報を取得する
     png = stbi_load_from_memory(
@@ -49,6 +57,39 @@ LAppTextureManager::TextureInfo* LAppTextureManager::CreateTextureFromPngFile(st
         &height,
         &channels,
         STBI_rgb_alpha);
+    if (png == nullptr)
+    {
+        JniBridgeC::ReportDiag(("텍스처 PNG 디코드 실패(메모리 부족 가능): " + fileName).c_str());
+        LAppPal::ReleaseBytes(address);
+        return nullptr;
+    }
+
+    // GPU 가 지원하는 최대 크기를 넘으면 절반씩 줄여서 올린다 (검은 화면 방지)
+    GLint maxTex = 2048;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+    {
+        char b[160]; snprintf(b, sizeof(b), "GL_MAX_TEXTURE_SIZE=%d, 텍스처=%dx%d", (int)maxTex, width, height);
+        JniBridgeC::ReportDiag(b);
+    }
+    while ((width > maxTex || height > maxTex) && width > 2 && height > 2)
+    {
+        const int nw = width / 2, nh = height / 2;
+        unsigned char* half = static_cast<unsigned char*>(malloc(static_cast<size_t>(nw) * nh * 4));
+        if (!half) break;
+        for (int y = 0; y < nh; y++)
+            for (int x = 0; x < nw; x++)
+                for (int c = 0; c < 4; c++)
+                {
+                    const int sx = x * 2, sy = y * 2;
+                    int sum = png[((sy) * width + sx) * 4 + c] + png[((sy) * width + sx + 1) * 4 + c]
+                            + png[((sy + 1) * width + sx) * 4 + c] + png[((sy + 1) * width + sx + 1) * 4 + c];
+                    half[(y * nw + x) * 4 + c] = static_cast<unsigned char>(sum / 4);
+                }
+        stbi_image_free(png);
+        png = half; width = nw; height = nh;
+        // 위에서 stbi_image_free 로 해제하면 안 되는 malloc 메모리이므로 아래 해제 단계에서 구분
+        JniBridgeC::ReportDiag("텍스처를 GL 한도에 맞춰 축소함");
+    }
     {
 #ifdef PREMULTIPLIED_ALPHA_ENABLE
         unsigned int* fourBytes = reinterpret_cast<unsigned int*>(png);
@@ -64,6 +105,14 @@ LAppTextureManager::TextureInfo* LAppTextureManager::CreateTextureFromPngFile(st
     glGenTextures(1, &textureId);
     glBindTexture(GL_TEXTURE_2D, textureId);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, png);
+    {
+        const GLenum err = glGetError();
+        if (err != GL_NO_ERROR)
+        {
+            char b[120]; snprintf(b, sizeof(b), "glTexImage2D 오류 0x%x (%dx%d)", (int)err, width, height);
+            JniBridgeC::ReportDiag(b);
+        }
+    }
     glGenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
