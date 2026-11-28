@@ -1,0 +1,26 @@
+{
+ "Version": 3,
+ "FileReferences": {
+  "Moc": "Mahiro.moc3",
+  "Textures": [
+   "texture_00.png"
+  ],
+  "Physics": "Mahiro.physics3.json",
+  "DisplayInfo": "Mahiro.cdi3.json"
+ },
+ "Groups": [
+  {
+   "Target": "Parameter",
+   "Name": "EyeBlink",
+   "Ids": [
+    "ParamEyeLOpen",
+    "ParamEyeROpen"
+   ]
+  },
+  {
+   "Target": "Parameter",
+   "Name": "LipSync",
+   "Ids": []
+  }
+ ]
+}

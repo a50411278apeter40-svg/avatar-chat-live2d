@@ -8,3 +8,10 @@ config.local.json
 shots/
 history/
 workspace/
+sdk/
+sdk_tmp/
+sdk.zip
+local.properties
+.gradle/
+build/
+*.apk
