@@ -26,17 +26,17 @@ if not _pw_has_chromium(pw_root):
     import subprocess
     os.makedirs(pw_root, exist_ok=True)
     env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=pw_root)
-    print("[빌드] Playwright Chromium 내려받는 중:", pw_root, flush=True)
+    print("[build] downloading Playwright Chromium to:", pw_root, flush=True)
     r = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium", "ffmpeg"], env=env)
     if r.returncode != 0 or not _pw_has_chromium(pw_root):
-        raise SystemExit("[빌드 중단] Playwright Chromium 설치 실패. 인터넷 연결을 확인하세요. 경로: " + pw_root)
+        raise SystemExit("[build aborted] Playwright Chromium install failed. Check internet. path: " + pw_root)
 _found = False
 for name in sorted(os.listdir(pw_root)):
     full = os.path.join(pw_root, name)
     if os.path.isdir(full) and (name.startswith("chromium-") or name.startswith("ffmpeg-")):
         datas += [(full, os.path.join("ms-playwright", name))]      # chromium_headless_shell-* 는 접두사가 달라 제외됨
         _found = _found or name.startswith("chromium-")
-print("[빌드] 번들할 브라우저:", [d[1] for d in datas if "ms-playwright" in d[1]], flush=True)
+print("[build] bundling browsers:", [d[1] for d in datas if "ms-playwright" in d[1]], flush=True)
 
 if os.path.exists(os.path.join(HERE, "config.json")):
     datas += [(os.path.join(HERE, "config.json"), ".")]

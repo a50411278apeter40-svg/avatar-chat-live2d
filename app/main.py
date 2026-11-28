@@ -5,6 +5,27 @@
 """
 from __future__ import annotations
 
+import io as _io, sys as _sys
+
+
+def _safe_stdio():
+    """창 없는(console=False) exe 는 stdout 이 None 이고, 콘솔은 cp949/cp1252 라 한글 print 가 예외를 낸다.
+    어떤 경우에도 print 때문에 앱이 죽지 않게 UTF-8 + errors=replace 로 감싼다."""
+    for name in ("stdout", "stderr"):
+        st = getattr(_sys, name, None)
+        try:
+            if st is None:
+                setattr(_sys, name, open(__import__("os").devnull, "w", encoding="utf-8"))
+            elif hasattr(st, "reconfigure"):
+                st.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                setattr(_sys, name, _io.TextIOWrapper(st.buffer, encoding="utf-8", errors="replace", line_buffering=True))
+        except Exception:
+            pass
+
+
+_safe_stdio()
+
 import json
 import os
 import platform
