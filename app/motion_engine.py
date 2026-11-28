@@ -1,0 +1,376 @@
+"""자연스러운 아바타 모션 엔진 (순수 파이썬).
+
+Live2D 표준 파라미터 ID 를 매 프레임 직접 구동한다. 모델에 없는 파라미터는 건너뛰므로
+어떤 Live2D 모델에도 호환된다.
+
+프레임 순서 (live2d-py 에서 검증됨):
+    model.Update(dt)          # 내장 물리/포즈 계산
+    engine.update(dt)         # 여기서 SetParamById 로 값을 덮어쓴다  (반드시 Update 이후)
+    model.Draw()
+
+레이어(아래에서 위로):
+  1) idle      : 노이즈 기반 호흡 / 머리·몸 sway / 시선 사케이드 / 비대칭 깜빡임
+  2) 표정      : 감정 -> 파라미터 목표값, 가중치 스프링으로 부드럽게 전환
+  3) 제스처    : 키프레임 + 이징 (예비동작 -> 본동작 -> 복귀)
+  4) 발화      : 실제 음량 기반 립싱크 + 강세 끄덕임
+  5) 스프링    : 임계감쇠 스프링으로 최종 값을 평활
+"""
+from __future__ import annotations
+
+import math
+import random
+from typing import Callable, Dict, List, Optional, Tuple
+
+
+# ------------------------------------------------------------------ 유틸
+def clamp(v: float, a: float, b: float) -> float:
+    return a if v < a else b if v > b else v
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def ease_in_out(t: float) -> float:
+    return 4 * t * t * t if t < 0.5 else 1 - math.pow(-2 * t + 2, 3) / 2
+
+
+def ease_out(t: float) -> float:
+    return 1 - math.pow(1 - t, 3)
+
+
+class Noise:
+    """부드러운 1D 값 노이즈(-1..1). seed 별로 독립."""
+
+    def __init__(self, seed: int):
+        rnd = random.Random(seed)
+        self.p = [rnd.random() for _ in range(256)]
+
+    def __call__(self, x: float) -> float:
+        i = math.floor(x)
+        f = x - i
+        f = f * f * (3 - 2 * f)
+        a = self.p[i & 255]
+        b = self.p[(i + 1) & 255]
+        return (a + (b - a) * f) * 2 - 1
+
+
+class Spring:
+    """임계감쇠 스프링: 오버슈트 없이 목표를 부드럽게 따라간다."""
+
+    __slots__ = ("x", "v", "omega")
+
+    def __init__(self, x: float = 0.0, omega: float = 12.0):
+        self.x, self.v, self.omega = x, 0.0, omega
+
+    def step(self, target: float, dt: float, omega: Optional[float] = None) -> float:
+        w = omega or self.omega
+        f = 1 + 2 * dt * w
+        h = dt * w * w
+        h2 = dt * h
+        det = 1.0 / (f + h2)
+        nx = (f * self.x + dt * self.v + h2 * target) * det
+        nv = (self.v + h * (target - self.x)) * det
+        self.x, self.v = nx, nv
+        return nx
+
+
+# ------------------------------------------------------------------ 표정
+# 값은 '파라미터 목표(편차)'. 특수 키: eyeOpen, eyeShift(x,y), mouthBase
+# 모델 고유 표정 파라미터(Param19 등)는 expression_map.json 으로 따로 덮어쓴다.
+EXPRESSIONS: Dict[str, Dict] = {
+    "neutral": {},
+    "happy": {"ParamEyeLSmile": 1, "ParamEyeRSmile": 1, "ParamMouthForm": 0.9, "ParamBrowLY": 0.3, "ParamBrowRY": 0.3,
+              "ParamCheek": 0.35, "eyeOpen": 0.92},
+    "sad": {"ParamBrowLAngle": -0.7, "ParamBrowRAngle": -0.7, "ParamBrowLY": -0.3, "ParamBrowRY": -0.3,
+            "ParamMouthForm": -0.8, "ParamAngleY": -6, "eyeOpen": 0.78, "ParamBrowLForm": -0.6, "ParamBrowRForm": -0.6},
+    "angry": {"ParamBrowLAngle": 0.85, "ParamBrowRAngle": 0.85, "ParamBrowLY": -0.5, "ParamBrowRY": -0.5,
+              "ParamMouthForm": -0.7, "ParamBrowLForm": -0.8, "ParamBrowRForm": -0.8, "eyeOpen": 1.05},
+    "surprised": {"ParamBrowLY": 1, "ParamBrowRY": 1, "mouthBase": 0.45, "ParamMouthForm": 0.1, "eyeOpen": 1.18,
+                  "ParamAngleY": 4},
+    "shy": {"ParamCheek": 1, "ParamEyeLSmile": 0.5, "ParamEyeRSmile": 0.5, "ParamMouthForm": 0.2, "ParamAngleY": -5,
+            "ParamAngleZ": 5, "ParamBrowLY": 0.2, "ParamBrowRY": 0.2, "eyeOpen": 0.82, "eyeShift": (-0.35, -0.3)},
+    "thinking": {"ParamBrowLY": 0.4, "ParamBrowRY": -0.1, "ParamBrowLAngle": 0.3, "ParamMouthForm": -0.15,
+                 "ParamAngleZ": 5, "ParamAngleX": 5, "eyeShift": (0.5, 0.55), "eyeOpen": 0.95},
+    "sleepy": {"eyeOpen": 0.45, "ParamBrowLY": -0.2, "ParamBrowRY": -0.2, "ParamMouthForm": -0.1, "ParamAngleY": -5},
+    "smug": {"ParamEyeLSmile": 0.6, "ParamEyeRSmile": 0.2, "ParamMouthForm": 0.55, "ParamBrowLY": 0.5,
+             "ParamBrowRY": -0.2, "ParamBrowRAngle": 0.5, "eyeOpen": 0.8, "ParamAngleZ": -4},
+    "worried": {"ParamBrowLAngle": -0.8, "ParamBrowRAngle": -0.8, "ParamBrowLY": 0.45, "ParamBrowRY": 0.45,
+                "ParamMouthForm": -0.5, "ParamBrowLForm": -0.5, "ParamBrowRForm": -0.5, "eyeOpen": 0.95},
+}
+
+# ------------------------------------------------------------------ 제스처 (키프레임: (시간, {파라미터: 추가 편차}))
+GESTURES: Dict[str, Dict] = {
+    "nod": {"dur": 0.95, "keys": [
+        (0.00, {}), (0.10, {"ParamAngleY": 3, "ParamBodyAngleY": 1}),
+        (0.30, {"ParamAngleY": -13, "ParamBodyAngleY": -3}), (0.50, {"ParamAngleY": 2}),
+        (0.68, {"ParamAngleY": -9, "ParamBodyAngleY": -2}), (0.95, {})]},
+    "shake_head": {"dur": 1.2, "keys": [
+        (0.00, {}), (0.12, {"ParamAngleX": 4, "ParamAngleZ": 1}),
+        (0.30, {"ParamAngleX": -16, "ParamAngleZ": -3, "ParamBodyAngleX": -3}),
+        (0.55, {"ParamAngleX": 15, "ParamAngleZ": 3, "ParamBodyAngleX": 3}),
+        (0.80, {"ParamAngleX": -9, "ParamAngleZ": -2, "ParamBodyAngleX": -2}), (1.20, {})]},
+    "tilt_head": {"dur": 1.6, "keys": [
+        (0.00, {}), (0.15, {"ParamAngleZ": -2}),
+        (0.45, {"ParamAngleZ": 13, "ParamAngleX": 4, "ParamBodyAngleZ": 3, "ParamEyeBallX": 0.2}),
+        (1.15, {"ParamAngleZ": 12, "ParamAngleX": 4, "ParamBodyAngleZ": 3, "ParamEyeBallX": 0.2}), (1.60, {})]},
+    "wave": {"dur": 2.1, "keys": [
+        (0.00, {}), (0.20, {"ParamAngleZ": -3, "ParamBodyAngleZ": -2}),
+        (0.45, {"ParamAngleZ": 5, "ParamBodyAngleZ": 2}), (0.75, {"ParamAngleZ": 5}),
+        (1.05, {"ParamAngleZ": 5}), (1.35, {"ParamAngleZ": 4}), (1.65, {"ParamAngleZ": 2}), (2.10, {})]},
+    "bow": {"dur": 1.9, "keys": [
+        (0.00, {}), (0.18, {"ParamBodyAngleY": 2, "ParamAngleY": 3}),
+        (0.70, {"ParamBodyAngleY": -9, "ParamAngleY": -17}), (1.20, {"ParamBodyAngleY": -9, "ParamAngleY": -16}),
+        (1.90, {})]},
+    "look_left": {"dur": 1.8, "keys": [(0, {}), (0.25, {"ParamAngleX": 13, "ParamEyeBallX": -0.9, "ParamBodyAngleX": 3}),
+                                       (1.3, {"ParamAngleX": 13, "ParamEyeBallX": -0.9, "ParamBodyAngleX": 3}), (1.8, {})]},
+    "look_right": {"dur": 1.8, "keys": [(0, {}), (0.25, {"ParamAngleX": -13, "ParamEyeBallX": 0.9, "ParamBodyAngleX": -3}),
+                                        (1.3, {"ParamAngleX": -13, "ParamEyeBallX": 0.9, "ParamBodyAngleX": -3}), (1.8, {})]},
+    "look_up": {"dur": 1.6, "keys": [(0, {}), (0.25, {"ParamAngleY": 12, "ParamEyeBallY": 0.9}),
+                                     (1.1, {"ParamAngleY": 12, "ParamEyeBallY": 0.9}), (1.6, {})]},
+    "look_down": {"dur": 1.6, "keys": [(0, {}), (0.25, {"ParamAngleY": -12, "ParamEyeBallY": -0.9}),
+                                       (1.1, {"ParamAngleY": -12, "ParamEyeBallY": -0.9}), (1.6, {})]},
+    "blink": {"dur": 0.3, "keys": [(0, {}), (0.1, {"blink": 1}), (0.3, {})]},
+    "shrug": {"dur": 1.5, "keys": [
+        (0.00, {}), (0.15, {"ParamShoulder": -0.3}),
+        (0.40, {"ParamShoulder": 1, "ParamAngleZ": 6, "ParamBodyAngleZ": 2, "ParamBrowLY": 0.5, "ParamBrowRY": 0.5}),
+        (1.00, {"ParamShoulder": 1, "ParamAngleZ": 6, "ParamBodyAngleZ": 2, "ParamBrowLY": 0.5, "ParamBrowRY": 0.5}),
+        (1.50, {})]},
+    "lean_in": {"dur": 2.0, "keys": [
+        (0.00, {}), (0.2, {"ParamBodyAngleY": 1}),
+        (0.60, {"ParamBodyAngleY": -6, "ParamAngleY": -5, "ParamAngleZ": 4, "ParamBrowLY": 0.3, "ParamBrowRY": 0.3}),
+        (1.50, {"ParamBodyAngleY": -6, "ParamAngleY": -5, "ParamAngleZ": 4, "ParamBrowLY": 0.3, "ParamBrowRY": 0.3}),
+        (2.00, {})]},
+}
+
+EXPRESSION_NAMES = list(EXPRESSIONS.keys())
+GESTURE_NAMES = list(GESTURES.keys())
+
+
+# ------------------------------------------------------------------ 엔진
+class MotionEngine:
+    """model: live2d.Model (SetParamById / GetParamIds / Min/Max/Default 를 가진 객체)."""
+
+    def __init__(self, model, expression_map: Optional[Dict[str, Dict]] = None):
+        self.m = model
+        self.t = 0.0
+        self.n = [Noise(s) for s in (1, 2, 3, 4, 5, 6)]
+        self.range: Dict[str, Tuple[float, float, float]] = {}
+        for pid in model.GetParamIds():
+            self.range[pid] = (model.GetParamMinById(pid), model.GetParamMaxById(pid), model.GetParamDefaultById(pid))
+        self.has = set(self.range)
+
+        # 표정 사전: 기본 + 모델 고유 매핑(expression_map.json)으로 덮어쓰기/추가
+        self.expressions: Dict[str, Dict] = {k: dict(v) for k, v in EXPRESSIONS.items()}
+        for name, params in (expression_map or {}).items():
+            self.expressions.setdefault(name, {}).update(params)
+
+        self.springs: Dict[str, Spring] = {}
+        self.expr = "neutral"
+        self.expr_intensity = 0.7
+        self.expr_w = {k: Spring(1.0 if k == "neutral" else 0.0, 7.0) for k in self.expressions}
+
+        self.blink_t = -1.0
+        self.next_blink = 1.5 + random.random() * 2.5
+        self.double_blink = False
+        self.gaze = {"tx": 0.0, "ty": 0.0, "next": 0.8}
+
+        self.active: List[Dict] = []
+        self.speaking = False
+        self.voice = 0.0
+        self.prev_voice = 0.0
+        self.mouth = Spring(0.0, 30.0)
+        self.mouth_form = Spring(0.0, 18.0)
+        self.speak_energy = Spring(0.0, 5.0)
+        self.beat_kick = Spring(0.0, 16.0)
+        self.beat_target = 0.0
+        self.last_beat = -9.0
+        self.look_until = 0.0
+
+    # ---- 외부 API
+    def set_expression(self, name: str, intensity: float = 0.7) -> bool:
+        if name not in self.expressions:
+            return False
+        if name not in self.expr_w:
+            self.expr_w[name] = Spring(0.0, 7.0)
+        self.expr = name
+        self.expr_intensity = clamp(intensity, 0.0, 1.0)
+        return True
+
+    def play_gesture(self, name: str, intensity: float = 0.6) -> bool:
+        d = GESTURES.get(name)
+        if not d or any(a["name"] == name for a in self.active):
+            return False
+        self.active.append({"name": name, "def": d, "t": 0.0, "k": lerp(0.55, 1.15, clamp(intensity, 0, 1))})
+        return True
+
+    def set_speaking(self, on: bool):
+        self.speaking = bool(on)
+
+    def set_voice_level(self, v: float):
+        self.voice = clamp(v, 0.0, 1.0)
+
+    def look_at(self, x: float, y: float, hold: float = 2.5):
+        self.gaze["tx"], self.gaze["ty"] = clamp(x, -1, 1), clamp(y, -1, 1)
+        self.gaze["next"] = self.t + hold
+
+    # ---- 내부
+    def _spring(self, key: str, target: float, dt: float, omega: float) -> float:
+        s = self.springs.get(key)
+        if s is None:
+            s = self.springs[key] = Spring(target, omega)
+        return s.step(target, dt, omega)
+
+    def _neutral(self, pid: str) -> float:
+        mn, mx, _ = self.range[pid]
+        if pid == "ParamBreath":
+            return mn
+        if mn <= 0 <= mx:
+            return 0.0
+        return (mn + mx) / 2
+
+    def _set(self, pid: str, v: float):
+        if pid in self.has:
+            mn, mx, _ = self.range[pid]
+            self.m.SetParamById(pid, clamp(v, mn, mx))
+
+    def _sample_gestures(self, dt: float) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for g in self.active[:]:
+            g["t"] += dt
+            if g["t"] >= g["def"]["dur"]:
+                self.active.remove(g)
+                continue
+            ks = g["def"]["keys"]
+            a, b = ks[0], ks[-1]
+            for j in range(len(ks) - 1):
+                if ks[j][0] <= g["t"] <= ks[j + 1][0]:
+                    a, b = ks[j], ks[j + 1]
+                    break
+            span = max(1e-4, b[0] - a[0])
+            u = ease_in_out(clamp((g["t"] - a[0]) / span, 0, 1))
+            for pid in set(a[1]) | set(b[1]):
+                out[pid] = out.get(pid, 0.0) + lerp(a[1].get(pid, 0.0), b[1].get(pid, 0.0), u) * g["k"]
+        return out
+
+    # ---- 매 프레임 (Update 이후, Draw 이전에 호출)
+    def update(self, dt: float):
+        dt = min(0.05, max(1e-4, dt))
+        self.t += dt
+        t, n = self.t, self.n
+        P: Dict[str, float] = {}
+
+        def add(pid, v):
+            P[pid] = P.get(pid, 0.0) + v
+
+        # ===== 1) idle =====
+        boost = 1 + self.speak_energy.x * 0.6
+        bp = (t / 4.2) % 1.0
+        breath = ease_in_out(bp / 0.45) if bp < 0.45 else 1 - ease_in_out((bp - 0.45) / 0.55)
+        add("ParamBreath", breath)
+        add("ParamBodyAngleY", (breath - 0.5) * 0.9)
+        add("ParamShoulder", (breath - 0.5) * 0.25)
+        add("ParamAngleX", n[0](t * 0.23) * 4.2 * boost + n[1](t * 0.61) * 1.2)
+        add("ParamAngleY", n[2](t * 0.19) * 2.4 + n[3](t * 0.53) * 0.8 + (breath - 0.5) * 0.8)
+        add("ParamAngleZ", n[4](t * 0.17) * 2.6 + n[0](t * 0.47) * 0.9)
+        add("ParamBodyAngleX", n[1](t * 0.15) * 2.0)
+        add("ParamBodyAngleZ", n[5](t * 0.13) * 1.6 + n[2](t * 0.31) * 0.6)
+
+        g = self.gaze
+        if t > g["next"]:
+            if random.random() < 0.45:
+                g["tx"], g["ty"] = n[0](t) * 0.15, n[1](t) * 0.1
+            else:
+                g["tx"], g["ty"] = (random.random() * 2 - 1) * 0.65, (random.random() * 2 - 1) * 0.4
+            g["next"] = t + 0.7 + random.random() * 2.8
+        gx = self._spring("_gx", g["tx"], dt, 38)
+        gy = self._spring("_gy", g["ty"], dt, 38)
+        add("ParamEyeBallX", gx)
+        add("ParamEyeBallY", gy)
+        add("ParamAngleX", -gx * 3.5)
+        add("ParamAngleY", gy * 2.5)
+
+        # ===== 2) 표정 =====
+        expr_eye, shift_x, shift_y, mouth_base = 1.0, 0.0, 0.0, 0.0
+        for k, params in self.expressions.items():
+            w = self.expr_w[k].step(1.0 if k == self.expr else 0.0, dt)
+            if k != "neutral":
+                w *= self.expr_intensity
+            if k == "neutral" or w < 0.002:
+                continue
+            for pid, v in params.items():
+                if pid == "eyeOpen":
+                    expr_eye = lerp(expr_eye, v, w)
+                elif pid == "eyeShift":
+                    shift_x += v[0] * w
+                    shift_y += v[1] * w
+                elif pid == "mouthBase":
+                    mouth_base += v * w
+                else:
+                    add(pid, v * w)
+        add("ParamEyeBallX", shift_x)
+        add("ParamEyeBallY", shift_y)
+
+        # ===== 3) 제스처 =====
+        gblink = 0.0
+        for pid, v in self._sample_gestures(dt).items():
+            if pid == "blink":
+                gblink = max(gblink, v)
+            else:
+                add(pid, v)
+
+        # ===== 4) 발화 =====
+        self.speak_energy.step(1.0 if self.speaking else 0.0, dt)
+        mouth_t = clamp(math.pow(self.voice, 0.7) * 1.25, 0, 1) if self.speaking else 0.0
+        mouth = self.mouth.step(mouth_t + mouth_base, dt, 42 if mouth_t > self.mouth.x else 24)
+        form_t = lerp(0.15, -0.35, clamp(self.voice * 1.4, 0, 1)) if self.speaking else 0.0
+        add("ParamMouthForm", self.mouth_form.step(form_t, dt) * (0.7 if self.speaking else 0.0))
+        rise = self.voice - self.prev_voice
+        self.prev_voice = self.voice
+        if self.speaking and rise > 0.22 and self.voice > 0.45 and t - self.last_beat > 0.42:
+            self.last_beat, self.beat_target = t, 1.0
+        self.beat_target = lerp(self.beat_target, 0.0, clamp(dt * 7, 0, 1))
+        kick = self.beat_kick.step(self.beat_target, dt, 16)
+        add("ParamAngleY", -kick * 2.6)
+        add("ParamBodyAngleY", -kick * 0.9)
+        add("ParamEyeBallX", -gx * self.speak_energy.x * 0.5)
+
+        # ===== 깜빡임 (빨리 감고 천천히 뜸, 가끔 이중 깜빡임) =====
+        close = 0.0
+        if self.blink_t < 0 and t > self.next_blink:
+            self.blink_t = 0.0
+        if self.blink_t >= 0:
+            self.blink_t += dt
+            D, H, U = 0.085, 0.025, 0.17
+            if self.blink_t < D:
+                close = ease_in_out(self.blink_t / D)
+            elif self.blink_t < D + H:
+                close = 1.0
+            elif self.blink_t < D + H + U:
+                close = 1 - ease_out((self.blink_t - D - H) / U)
+            else:
+                self.blink_t = -1.0
+                if not self.double_blink and random.random() < 0.18:
+                    self.double_blink, self.next_blink = True, t + 0.18
+                else:
+                    self.double_blink = False
+                    self.next_blink = t + 2.0 + random.random() * 4.5 - (0.6 if self.speaking else 0.0)
+        close = max(close, gblink)
+
+        # ===== 합성 & 스프링 평활 =====
+        eye_base = self._spring("_eyeBase", clamp(expr_eye, 0, 1.2), dt, 10)
+        eye_open = eye_base * (1 - close)
+        self._set("ParamEyeLOpen", eye_open)
+        self._set("ParamEyeROpen", eye_open)
+        self._set("ParamMouthOpenY", mouth)
+
+        for pid, v in P.items():
+            if pid not in self.has:
+                continue
+            om = 9 if ("Angle" in pid or "Body" in pid) else 16 if any(s in pid for s in ("Eye", "Brow", "Mouth", "Cheek")) else 11
+            self._set(pid, self._neutral(pid) + self._spring(pid, v, dt, om))
+        # 이번 프레임에 값이 없는 파라미터는 중립으로 복귀(제스처 종료 후 잔상 방지)
+        for key in list(self.springs):
+            if key[0] == "_" or key in P or key not in self.has:
+                continue
+            self._set(key, self._neutral(key) + self._spring(key, 0.0, dt, 9))

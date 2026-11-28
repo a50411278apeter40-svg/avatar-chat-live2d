@@ -1,0 +1,93 @@
+name: Build AvatarChat.exe
+
+on:
+  workflow_dispatch:
+    inputs:
+      stt_models:
+        description: "exe 에 넣을 음성인식 모델 (base=작고 Winlator 안전 / base+small=정확도 높음, 용량 큼)"
+        type: choice
+        default: base
+        options: [base, base+small]
+  push:
+    branches: [main]
+    paths: ["app/**", "models/**", "avatar.spec", "requirements.txt", ".github/workflows/build-exe.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+
+      - name: 의존성 설치
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: 음성인식(faster-whisper) 모델 내려받기
+        shell: pwsh
+        run: |
+          $want = "${{ github.event.inputs.stt_models }}"
+          if ([string]::IsNullOrEmpty($want)) { $want = "base" }
+          $names = @("base")
+          if ($want -eq "base+small") { $names += "small" }
+          $files = @("config.json","model.bin","tokenizer.json","vocabulary.txt")
+          foreach ($n in $names) {
+            $dir = "stt_models/whisper-$n"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            foreach ($f in $files) {
+              $url = "https://huggingface.co/Systran/faster-whisper-$n/resolve/main/$f"
+              Write-Host "받는 중: $url"
+              curl.exe -L --fail --retry 5 --retry-delay 5 -o "$dir/$f" $url
+              if ($LASTEXITCODE -ne 0) { throw "다운로드 실패: $url" }
+            }
+            Get-ChildItem $dir | Format-Table Name, Length
+          }
+
+      - name: 사전 점검 (모델/임포트)
+        shell: pwsh
+        run: |
+          if (-not (Get-ChildItem models -Recurse -Filter *.model3.json)) { throw "models 에 model3.json 이 없습니다" }
+          python -c "import live2d, glfw, miniaudio, faster_whisper, edge_tts, langchain_google_genai, tkinter; print('imports ok')"
+
+      - name: PyInstaller 로 단일 exe 빌드
+        shell: pwsh
+        run: python -m PyInstaller --noconfirm --clean avatar.spec
+
+      - name: 결과 확인
+        shell: pwsh
+        run: |
+          $exe = "dist/AvatarChat.exe"
+          if (-not (Test-Path $exe)) { throw "exe 가 만들어지지 않았습니다" }
+          $mb = [math]::Round((Get-Item $exe).Length / 1MB)
+          Write-Host "AvatarChat.exe = $mb MB"
+          "$mb" | Out-File exe_size.txt
+          # 실행 가능한지(번들 임포트 오류 검출): --version 은 창을 만들지 않는다
+          $p = Start-Process -FilePath $exe -ArgumentList "--version" -PassThru -Wait -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          Get-Content out.txt, err.txt -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "exe 실행 실패 (exit $($p.ExitCode))" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AvatarChat-exe
+          path: dist/AvatarChat.exe
+          retention-days: 30
+          compression-level: 0
+
+      - name: Release 로 게시 (대용량은 Release 로 받는 것이 편함)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+          gh release create $tag "dist/AvatarChat.exe" --title "AvatarChat.exe ($tag)" --notes "단일 exe. Windows/Winlator. GEMINI_API_KEY 는 첫 실행 때 입력." --repo ${{ github.repository }}

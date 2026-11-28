@@ -1,0 +1,13 @@
+live2d-py==1.1.1
+glfw
+PyOpenGL
+numpy
+pillow
+langchain
+langchain-core
+langchain-google-genai
+edge-tts
+faster-whisper
+miniaudio
+sounddevice
+pyinstaller

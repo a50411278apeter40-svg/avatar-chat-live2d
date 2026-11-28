@@ -1,0 +1,8 @@
+stt_models/
+dist/
+build/
+__pycache__/
+*.pyc
+.env
+config.local.json
+shots/
