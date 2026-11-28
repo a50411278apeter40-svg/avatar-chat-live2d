@@ -1,3 +1,4 @@
+import sys
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller onefile: 모델/음성인식 모델/셰이더/VAD 를 exe 하나에 모두 포함한다.
 import os
@@ -14,21 +15,28 @@ for name in ("whisper-small", "whisper-base"):
     if os.path.isdir(p):
         datas += [(p, os.path.join("stt_models", name))]
 # Playwright 브라우저(Chromium, headless=False 용 풀 크로미움 + ffmpeg)를 exe 안에 포함한다.
-# headless shell 은 쓰지 않으므로 제외해 용량을 줄인다. (빌드 전에 `playwright install chromium ffmpeg` 필요)
+# headless shell 은 쓰지 않으므로 제외해 용량을 줄인다.
+# 빌드 머신에 브라우저가 없으면 여기서 직접 내려받는다 (워크플로/로컬 빌드 어느 쪽이든 한 번에 동작).
+def _pw_has_chromium(root):
+    return os.path.isdir(root) and any(
+        n.startswith("chromium-") and os.path.isdir(os.path.join(root, n)) for n in os.listdir(root))
+
 pw_root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.join(HERE, "ms-playwright")
-if not os.path.isdir(pw_root):
-    pw_root = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ms-playwright") \
-        if os.name == "nt" else os.path.expanduser("~/.cache/ms-playwright")
+if not _pw_has_chromium(pw_root):
+    import subprocess
+    os.makedirs(pw_root, exist_ok=True)
+    env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=pw_root)
+    print("[빌드] Playwright Chromium 내려받는 중:", pw_root, flush=True)
+    r = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium", "ffmpeg"], env=env)
+    if r.returncode != 0 or not _pw_has_chromium(pw_root):
+        raise SystemExit("[빌드 중단] Playwright Chromium 설치 실패. 인터넷 연결을 확인하세요. 경로: " + pw_root)
 _found = False
-if os.path.isdir(pw_root):
-    for name in sorted(os.listdir(pw_root)):
-        full = os.path.join(pw_root, name)
-        if os.path.isdir(full) and (name.startswith("chromium-") or name.startswith("ffmpeg-")) \
-                and not name.startswith("chromium_headless_shell"):
-            datas += [(full, os.path.join("ms-playwright", name))]
-            _found = _found or name.startswith("chromium-")
-if not _found:
-    raise SystemExit("[빌드 중단] Playwright Chromium 을 찾지 못했습니다. 먼저 `python -m playwright install chromium ffmpeg` 를 실행하세요. 경로: " + pw_root)
+for name in sorted(os.listdir(pw_root)):
+    full = os.path.join(pw_root, name)
+    if os.path.isdir(full) and (name.startswith("chromium-") or name.startswith("ffmpeg-")):
+        datas += [(full, os.path.join("ms-playwright", name))]      # chromium_headless_shell-* 는 접두사가 달라 제외됨
+        _found = _found or name.startswith("chromium-")
+print("[빌드] 번들할 브라우저:", [d[1] for d in datas if "ms-playwright" in d[1]], flush=True)
 
 if os.path.exists(os.path.join(HERE, "config.json")):
     datas += [(os.path.join(HERE, "config.json"), ".")]
