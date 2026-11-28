@@ -1,0 +1,70 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK / NDK / CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" \
+            "ndk;26.3.11579264" "cmake;3.22.1" > /dev/null
+
+      - name: Cubism SDK for Native 내려받기
+        env:
+          SDK_FILE_ID: 1R1up5pQrbcy3ji9SCbIhkFW5TREpz-Sd
+        run: |
+          pip install -q gdown
+          gdown "https://drive.google.com/uc?id=$SDK_FILE_ID" -O sdk.zip
+          python3 - <<'PY'
+          import zipfile, shutil, os
+          zipfile.ZipFile("sdk.zip").extractall("sdk_tmp")
+          root = [d for d in os.listdir("sdk_tmp") if d.startswith("CubismSdkForNative")][0]
+          shutil.move(os.path.join("sdk_tmp", root), "sdk")
+          assert os.path.exists("sdk/Core/lib/android/arm64-v8a/libLive2DCubismCore.a")
+          PY
+
+      - name: local.properties
+        run: echo "sdk.dir=$ANDROID_HOME" > app_proj/local.properties
+
+      - name: Gradle 빌드
+        working-directory: app_proj
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :Demo:assembleDebug --stacktrace
+
+      - name: APK 정리
+        run: |
+          APK=$(find app_proj -name "*.apk" | head -1)
+          ls -l "$APK"
+          cp "$APK" Avatar.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Avatar-apk
+          path: Avatar.apk
+
+      - name: Release 게시
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="apk-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" Avatar.apk --title "Avatar apk $TAG"
+          
