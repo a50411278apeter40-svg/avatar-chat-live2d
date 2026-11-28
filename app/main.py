@@ -134,6 +134,13 @@ class App:
 
         from agent import AvatarAgent
         self.agent = AvatarAgent(self.cfg["gemini_api_key"], self.catalog, model=self.cfg["model"])
+        # 스크린샷에 아바타/말풍선/입력창이 찍히지 않도록: 작업 스레드 -> UI 스레드로 숨김/복원 요청
+        self._ui_calls: "queue.Queue" = queue.Queue()
+        from extra_tools import SCREEN
+        SCREEN.hide_hook = lambda: self._on_ui(self._hide_ui)
+        SCREEN.show_hook = lambda: self._on_ui(self._show_ui)
+        if self.agent.extra_errors:
+            print("[추가 도구 로드 실패]", self.agent.extra_errors)
         # 도구/태그로 들어온 동작은 '문장 재생 시작 시점'에 실행되도록 클립에 붙여 둔다
         self._clip_actions: dict[int, list] = {}
         self._pending_turn_done = False
@@ -145,8 +152,40 @@ class App:
         threading.Thread(target=self._load_stt, daemon=True).start()
 
         self.last = time.time()
-        self.bubble.show("안녕하세요! 말을 걸어 주세요.", 1.5)
+        n = getattr(self.agent, "restored", 0)
+        hello = "다시 만나서 반가워요! 지난 대화를 기억하고 있어요." if (n or self.agent.chat.summary) else "안녕하세요! 말을 걸어 주세요."
+        self.bubble.show(hello, 1.5)
         self.bubble.hide(after_ms=3500)
+
+    # ---------------------------------------------------------------- 스크린샷용 숨김/복원 (UI 스레드에서 실행)
+    def _on_ui(self, fn, timeout: float = 3.0):
+        done = threading.Event()
+        self._ui_calls.put((fn, done))
+        done.wait(timeout)
+
+    def _hide_ui(self):
+        import glfw
+        try:
+            glfw.hide_window(self.overlay.window)
+        except Exception:
+            pass
+        for w in (self.input_win, self.bubble.win):
+            try:
+                w.withdraw()
+            except Exception:
+                pass
+        self.root.update_idletasks()
+
+    def _show_ui(self):
+        import glfw
+        try:
+            glfw.show_window(self.overlay.window)
+        except Exception:
+            pass
+        try:
+            self.input_win.deiconify()
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 입력창 / 마이크 버튼
     def _build_input_window(self):
@@ -181,9 +220,15 @@ class App:
 
     def _submit(self):
         t = self.entry.get().strip()
-        if t:
-            self.entry.delete(0, "end")
-            self.ask(t)
+        if not t:
+            return
+        self.entry.delete(0, "end")
+        if t in ("/초기화", "/reset", "/기억초기화"):
+            self.agent.reset()                      # 모델이 기억하는 대화만 비움 (history/log.jsonl 은 보관)
+            self.bubble.show("대화 기억을 초기화했어요. (기록 파일은 보관돼요)", 1.5)
+            self.bubble.hide(after_ms=3000)
+            return
+        self.ask(t)
 
     # ---------------------------------------------------------------- STT
     def _load_stt(self):
@@ -337,6 +382,15 @@ class App:
         except queue.Empty:
             pass
 
+        try:
+            while True:
+                fn, done = self._ui_calls.get_nowait()
+                try:
+                    fn()
+                finally:
+                    done.set()
+        except queue.Empty:
+            pass
         self.overlay.poll()
         if self.overlay.should_close():
             return self.shutdown()

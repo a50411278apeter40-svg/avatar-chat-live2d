@@ -20,7 +20,13 @@ orig=A.ChatGoogleGenerativeAI
 class FakeFactory:
     def __init__(self,**k): pass
     def bind_tools(self,t): return Fake()
-A.ChatGoogleGenerativeAI=FakeFactory
+class FakeFactory2:
+    def __init__(self,**k): pass
+    def bind_tools(self,t): return Fake()
+A.ChatGoogleGenerativeAI=FakeFactory2
+import tempfile, pathlib
+_orig=A.AvatarAgent.__init__
+A.AvatarAgent.__init__=lambda self,*a,**k:_orig(self,*a,history_dir=pathlib.Path(tempfile.mkdtemp())/'h',**k)
 app=M.App()
 log=[]; oh=app._handle
 def spy(ev):
