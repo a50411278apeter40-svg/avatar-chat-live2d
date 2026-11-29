@@ -96,7 +96,7 @@ GESTURE_NAMES = ["nod", "shake_head", "tilt_head", "wave", "bow", "look_left", "
 
 def build_system_prompt(name: str, model_info: str) -> str:
     return SYSTEM_PROMPT.format(
-        name="정소윤"
+        name=name or "정소윤",
         emotions=", ".join(EMOTION_NAMES),
         gestures=", ".join(GESTURE_NAMES),
         model_info=model_info or "(모델 정보 없음)",
