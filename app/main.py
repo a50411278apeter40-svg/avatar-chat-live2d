@@ -5,26 +5,11 @@
 """
 from __future__ import annotations
 
-import io as _io, sys as _sys
 
-
-def _safe_stdio():
-    """창 없는(console=False) exe 는 stdout 이 None 이고, 콘솔은 cp949/cp1252 라 한글 print 가 예외를 낸다.
-    어떤 경우에도 print 때문에 앱이 죽지 않게 UTF-8 + errors=replace 로 감싼다."""
-    for name in ("stdout", "stderr"):
-        st = getattr(_sys, name, None)
-        try:
-            if st is None:
-                setattr(_sys, name, open(__import__("os").devnull, "w", encoding="utf-8"))
-            elif hasattr(st, "reconfigure"):
-                st.reconfigure(encoding="utf-8", errors="replace")
-            else:
-                setattr(_sys, name, _io.TextIOWrapper(st.buffer, encoding="utf-8", errors="replace", line_buffering=True))
-        except Exception:
-            pass
-
-
-_safe_stdio()
+import traceback
+import crashlog
+from crashlog import step, log, log_dir, optional
+crashlog.install()
 
 import json
 import os
@@ -101,6 +86,70 @@ def save_key(key: str):
     (USR / ".env").write_text(f"GEMINI_API_KEY={key}\n", encoding="utf-8")
 
 
+
+class _NullModel:
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class NullOverlay:
+    """OpenGL 창을 못 만들었을 때 쓰는 대체물: 같은 인터페이스, 아무것도 그리지 않는다.
+    (아바타 없이도 입력창/말풍선/대화는 계속 동작하게 하기 위함)"""
+    window = None
+    model = _NullModel()
+    mode = "none"
+
+    def __init__(self, size=(400, 520)):
+        self.size = list(size)
+        self._on_close = None
+
+    def set_handlers(self, on_pet=None, on_close=None):
+        self._on_close = on_close
+
+    def poll(self): pass
+    def should_close(self): return False
+    def begin_frame(self, dt): pass
+    def end_frame(self): pass
+    def close(self): pass
+    def resize(self, w, h): pass
+    def head_anchor(self): return (self.size[0] // 2, 120)
+    def window_rect(self):
+        try:
+            import tkinter as _tk
+            r = _tk._default_root
+            sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        except Exception:
+            sw, sh = 1280, 720
+        return (sw - self.size[0] - 24, sh - self.size[1] - 80, self.size[0], self.size[1])
+
+
+
+class NullTTS:
+    """TTS 를 못 쓸 때(네트워크/오디오 라이브러리 문제): 소리 없이 텍스트만 보여 준다."""
+    def synth(self, text):
+        return None
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class NullPlayer:
+    """오디오 재생을 못 쓸 때의 대체물. 소리는 안 나지만 앱은 계속 동작한다."""
+    busy = False
+    def set_callbacks(self, **k): pass
+    def enqueue(self, clip): pass
+    def stop(self): pass
+    def close(self): pass
+    def lip_state(self): return (0.0, 0.0, False)
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class NullEngine:
+    speaking = False
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
 # ------------------------------------------------------------------ 앱
 class App:
     def __init__(self):
@@ -129,7 +178,15 @@ class App:
             messagebox.showerror("Avatar Chat", "models 폴더에서 *.model3.json 을 찾지 못했습니다.")
             sys.exit(1)
         self.model_json = mj
-        self.overlay = Overlay(mj, size=(self.cfg["width"], self.cfg["height"]), mode=self.cfg["overlay_mode"])
+        step("2.오버레이(OpenGL) 창 생성 시도")
+        self.overlay = optional("오버레이(OpenGL 아바타 창)",
+                                lambda: Overlay(mj, size=(self.cfg["width"], self.cfg["height"]), mode=self.cfg["overlay_mode"]))
+        self.avatar_ok = self.overlay is not None
+        if not self.avatar_ok:
+            self.overlay = NullOverlay((self.cfg["width"], self.cfg["height"]))
+            self._overlay_failed_note = ("이 환경의 OpenGL 로는 아바타 창을 만들 수 없어 아바타 없이 실행합니다. "
+                                         f"자세한 원인: {log_dir()}")
+            log("아바타 없이 계속 진행")
 
         from avatar_tools import scan_model
         from motion_engine import MotionEngine
@@ -141,18 +198,29 @@ class App:
                 emap = json.loads(mp.read_text(encoding="utf-8"))
             except Exception:
                 pass
-        self.engine = MotionEngine(self.overlay.model, emap)
+        step("3.모션 엔진")
+        self.engine = (optional("모션 엔진", lambda: MotionEngine(self.overlay.model, emap)) if self.avatar_ok else None) or NullEngine()
 
         from bubble import Bubble
         self.bubble = Bubble(self.root)
 
-        from tts import TTS
-        from player import Player
-        self.tts = TTS(voice=self.cfg["voice"], rate=self.cfg["tts_rate"])
-        self.player = Player(latency_ms=int(self.cfg["latency_ms"]))
+        step("4.TTS/오디오 플레이어")
+
+        def _mk_tts():
+            from tts import TTS
+            return TTS(voice=self.cfg["voice"], rate=self.cfg["tts_rate"])
+
+        def _mk_player():
+            from player import Player
+            return Player(latency_ms=int(self.cfg["latency_ms"]))
+
+        self.tts = optional("TTS(음성 합성)", _mk_tts) or NullTTS()
+        self.player = optional("오디오 재생", _mk_player) or NullPlayer()
+        self.audio_ok = not isinstance(self.player, NullPlayer)
         self.player.set_callbacks(on_start=lambda c: self.events.put(("clip_start", c)),
                                   on_end=lambda c: self.events.put(("clip_end", c)))
 
+        step("5.AI 에이전트(LangChain/도구 로드)")
         from agent import AvatarAgent
         self.agent = AvatarAgent(self.cfg["gemini_api_key"], self.catalog, model=self.cfg["model"])
         # 스크린샷에 아바타/말풍선/입력창이 찍히지 않도록: 작업 스레드 -> UI 스레드로 숨김/복원 요청
@@ -166,6 +234,7 @@ class App:
         self._clip_actions: dict[int, list] = {}
         self._pending_turn_done = False
 
+        step("6.입력창 구성")
         self.overlay.set_handlers(on_pet=self._on_pet, on_close=self.shutdown)
         self._build_input_window()
         self.work: "queue.Queue[str]" = queue.Queue()
@@ -175,8 +244,11 @@ class App:
         self.last = time.time()
         n = getattr(self.agent, "restored", 0)
         hello = "다시 만나서 반가워요! 지난 대화를 기억하고 있어요." if (n or self.agent.chat.summary) else "안녕하세요! 말을 걸어 주세요."
+        if getattr(self, "_overlay_failed_note", None):
+            hello = "아바타 화면을 띄우지 못했어요. 대화는 할 수 있어요. 원인은 logs 폴더에 있어요."
         self.bubble.show(hello, 1.5)
-        self.bubble.hide(after_ms=3500)
+        self.bubble.hide(after_ms=6000 if not self.avatar_ok else 3500)
+        step("7.초기화 완료, 메인 루프 시작")
 
     # ---------------------------------------------------------------- 스크린샷용 숨김/복원 (UI 스레드에서 실행)
     def _on_ui(self, fn, timeout: float = 3.0):
@@ -187,7 +259,7 @@ class App:
     def _hide_ui(self):
         import glfw
         try:
-            glfw.hide_window(self.overlay.window)
+            if self.overlay.window is not None: glfw.hide_window(self.overlay.window)
         except Exception:
             pass
         for w in (self.input_win, self.bubble.win):
@@ -200,7 +272,7 @@ class App:
     def _show_ui(self):
         import glfw
         try:
-            glfw.show_window(self.overlay.window)
+            if self.overlay.window is not None: glfw.show_window(self.overlay.window)
         except Exception:
             pass
         try:
@@ -453,10 +525,23 @@ class App:
 
 
 def main():
+    crashlog.install()
     if "--version" in sys.argv:
         print("avatar-chat 1.0")
         return
-    App().run()
+    try:
+        step("1.App 초기화 시작")
+        App().run()
+        step("정상 종료")
+    except SystemExit:
+        raise
+    except BaseException as e:
+        txt = traceback.format_exc()
+        log("[main 치명적 오류]\n" + txt)
+        step(f"치명적 오류: {type(e).__name__}: {e}")
+        crashlog.fatal("Avatar Chat 시작 실패",
+                       f"{type(e).__name__}: {e}\n\n로그 위치:\n{log_dir()}\n\n(이 폴더의 trace.txt, app.log, native_crash.txt 를 보내 주세요)")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

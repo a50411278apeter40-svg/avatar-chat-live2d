@@ -50,12 +50,14 @@ for pkg in ("imageio_ffmpeg", "arxiv", "playwright", "langchain_community", "lan
 
 hidden += collect_submodules("langchain_google_genai") + collect_submodules("google.genai") + collect_submodules("OpenGL")
 hidden += collect_submodules("langchain_community.tools.playwright") + collect_submodules("langchain_community.agent_toolkits") + collect_submodules("langchain_experimental.tools") + collect_submodules("playwright") + collect_submodules("ddgs") + collect_submodules("wikipedia") + collect_submodules("pyautogui") + ["pyperclip", "extra_tools", "pyscreeze", "pymsgbox", "pytweening", "mouseinfo", "arxiv", "feedparser", "psutil", "imageio_ffmpeg", "bs4", "lxml", "lxml.etree", "lxml.html"]
-hidden += ["chat_history", "OpenGL.platform.win32", "OpenGL.platform.glx", "tkinter", "tkinter.font", "sounddevice", "_cffi_backend",
+hidden += ["crashlog", "chat_history", "OpenGL.platform.win32", "OpenGL.platform.glx", "tkinter", "tkinter.font", "sounddevice", "_cffi_backend",
            "avatar_tools", "prompts", "stream_parser", "agent", "tts", "stt", "player", "lipsync", "motion_engine", "overlay", "bubble"]
 
 a = Analysis([os.path.join(HERE, "app", "main.py")], pathex=[os.path.join(HERE, "app")],
              binaries=binaries, datas=datas, hiddenimports=hidden, excludes=["matplotlib", "PyQt5", "PyQt6", "PySide2", "PySide6", "IPython", "pytest"],
              noarchive=False)
 pyz = PYZ(a.pure)
+# 창 없는 exe(console=False). 진단이 필요하면 `AvatarChat.exe --console` 로 실행하면 콘솔 창이 붙는다
+# (crashlog.attach_console). Wine/Winlator 에서 오류를 눈으로 보기 위한 옵션.
 exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="AvatarChat", debug=False, bootloader_ignore_signals=False,
           strip=False, upx=False, runtime_tmpdir=None, console=False, disable_windowed_traceback=False)

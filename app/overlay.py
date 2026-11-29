@@ -38,7 +38,11 @@ class Overlay:
     def __init__(self, model_json: str, size=DEFAULT_SIZE, margin=24, mode: str = "auto"):
         """mode: auto | alpha | colorkey | solid"""
         if not glfw.init():
-            raise RuntimeError("glfw 초기화 실패")
+            try:
+                _c, _d = glfw.get_error()
+            except Exception:
+                _d = "?"
+            raise RuntimeError(f"glfw 초기화 실패: {_d}")
         self.size = list(size)
         self.margin = margin
         self.mode = mode
@@ -54,7 +58,11 @@ class Overlay:
         self._place_corner()
 
     # ---------------------------------------------------------------- 창
-    def _hints(self, alpha: bool):
+    # live2d-py 셰이더는 전부 '#version 120' (OpenGL 2.1) 이라 3.3 이 꼭 필요하지 않다.
+    # Wine/Winlator 의 OpenGL(Mesa/Zink/virgl)은 3.3 compat 을 못 주는 경우가 많아서 단계적으로 낮춰 시도한다.
+    GL_TIERS = [(3, 3, "compat"), (3, 0, "compat"), (2, 1, "none"), (0, 0, "none")]   # 마지막은 힌트 없음(드라이버 기본값)
+
+    def _hints(self, alpha: bool, tier=(3, 3, "compat"), visible: bool = False):
         glfw.default_window_hints()
         glfw.window_hint(glfw.DECORATED, glfw.FALSE)
         glfw.window_hint(glfw.FLOATING, glfw.TRUE)
@@ -62,43 +70,66 @@ class Overlay:
         glfw.window_hint(glfw.FOCUS_ON_SHOW, glfw.FALSE)
         glfw.window_hint(glfw.ALPHA_BITS, 8)
         glfw.window_hint(glfw.TRANSPARENT_FRAMEBUFFER, glfw.TRUE if alpha else glfw.FALSE)
-        glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
-        glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
-        glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_COMPAT_PROFILE)
-        glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+        major, minor, prof = tier
+        if major:
+            glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, major)
+            glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, minor)
+            if prof == "compat" and (major, minor) >= (3, 2):
+                glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_COMPAT_PROFILE)
+        glfw.window_hint(glfw.VISIBLE, glfw.TRUE if visible else glfw.FALSE)
 
     def _create_window(self):
+        from crashlog import log, step
         order = {"auto": ["alpha", "colorkey", "solid"], "alpha": ["alpha"],
                  "colorkey": ["colorkey"], "solid": ["solid"]}[self.mode]
-        last_err = None
+        errs = []
         for m in order:
-            self._hints(alpha=(m == "alpha"))
-            w = glfw.create_window(self.size[0], self.size[1], "Avatar", None, None)
-            if not w:
-                last_err = f"{m} 창 생성 실패"
-                continue
-            glfw.make_context_current(w)
-            glfw.swap_interval(1)
-            if m == "alpha":
-                # 실제로 투명이 켜졌는지 확인 (Wine 등에서는 요청해도 꺼져 있을 수 있다)
-                has_alpha = bool(glfw.get_window_attrib(w, glfw.TRANSPARENT_FRAMEBUFFER))
-                if not has_alpha and len(order) > 1:
-                    glfw.destroy_window(w)
-                    last_err = "투명 프레임버퍼 미지원 -> 다음 방식 시도"
+            for tier in self.GL_TIERS:
+                self._hints(alpha=(m == "alpha"), tier=tier)
+                w = glfw.create_window(self.size[0], self.size[1], "Avatar", None, None)
+                if not w:
+                    try:
+                        code, desc = glfw.get_error()
+                        errs.append(f"{m}/GL{tier[0]}.{tier[1]}: {desc}")
+                    except Exception:
+                        errs.append(f"{m}/GL{tier[0]}.{tier[1]}: 창 생성 실패")
                     continue
-                self.bg = (0.0, 0.0, 0.0, 0.0)
-            elif m == "colorkey":
-                self._enable_color_key(w)
-                self.bg = (*KEY_COLOR, 1.0) if self.mode != "solid" else self.bg
-            else:
-                self.bg = (0.93, 0.95, 0.99, 1.0)
-            self.window = w
-            if m == "colorkey" and self.bg[3] == 1.0 and self.bg[:3] != KEY_COLOR:
-                m = "solid"                      # 색상 키를 못 켠 경우
-            self.mode = m
-            break
+                glfw.make_context_current(w)
+                try:
+                    glfw.swap_interval(1)
+                except Exception:
+                    pass
+                if m == "alpha":
+                    # 실제로 투명이 켜졌는지 확인 (Wine 등에서는 요청해도 꺼져 있을 수 있다)
+                    has_alpha = bool(glfw.get_window_attrib(w, glfw.TRANSPARENT_FRAMEBUFFER))
+                    if not has_alpha and len(order) > 1:
+                        glfw.destroy_window(w)
+                        errs.append(f"alpha/GL{tier[0]}.{tier[1]}: 투명 프레임버퍼 미지원")
+                        break                              # GL 단계가 아니라 모드 문제 -> 다음 모드
+                    self.bg = (0.0, 0.0, 0.0, 0.0)
+                elif m == "colorkey":
+                    self._enable_color_key(w)
+                    self.bg = (*KEY_COLOR, 1.0) if self.mode != "solid" else self.bg
+                else:
+                    self.bg = (0.93, 0.95, 0.99, 1.0)
+                self.window = w
+                if m == "colorkey" and self.bg[3] == 1.0 and self.bg[:3] != KEY_COLOR:
+                    m = "solid"                      # 색상 키를 못 켠 경우
+                self.mode = m
+                self.gl_tier = tier
+                try:
+                    ver = glfw.get_window_attrib(w, glfw.CONTEXT_VERSION_MAJOR), glfw.get_window_attrib(w, glfw.CONTEXT_VERSION_MINOR)
+                except Exception:
+                    ver = "?"
+                log(f"오버레이 창 생성 성공: 모드={m}, GL 요청={tier[0]}.{tier[1]}, 실제 컨텍스트={ver}")
+                step(f"오버레이 창 OK 모드={m} GL={ver}")
+                break
+            if self.window:
+                break
         if not self.window:
-            raise RuntimeError(last_err or "창을 만들 수 없습니다")
+            detail = " | ".join(errs[-8:])
+            log(f"오버레이 창 생성 전부 실패: {detail}")
+            raise RuntimeError("OpenGL 창을 만들 수 없습니다 (" + detail + ")")
 
         glfw.set_mouse_button_callback(self.window, self._on_mouse)
         glfw.set_cursor_pos_callback(self.window, self._on_cursor)
