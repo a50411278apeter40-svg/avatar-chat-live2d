@@ -153,14 +153,83 @@ class Overlay:
             self.mode = "solid"
             self.bg = (0.93, 0.95, 0.99, 1.0)
 
+    # ---- 모델 텍스처 안전 축소 ---------------------------------------------------------------
+    # 사용자 모델의 텍스처는 8192x8192(RGBA 256MB, 밉맵 포함 약 340MB)다. Wine/Winlator 같은 GL 구현은
+    # 이런 큰 텍스처에서 NULL 을 돌려주고, live2d 네이티브 코드가 그걸 역참조해 즉사(access violation)한다.
+    # 파이썬 예외가 아니라서 잡을 수 없으므로, 로드 '전에' GL 한도와 환경을 보고 미리 줄인 사본으로 로드한다.
+    SAFE_TEX = 4096
+
+    def _gl_max_texture(self) -> int:
+        try:
+            from OpenGL.GL import glGetIntegerv, GL_MAX_TEXTURE_SIZE
+            v = int(glGetIntegerv(GL_MAX_TEXTURE_SIZE))
+            return v if v > 0 else 2048
+        except Exception:
+            return 2048
+
+    def _prepare_safe_model(self, model_json: str) -> str:
+        """텍스처가 한도(SAFE_TEX, GL 한도 중 작은 쪽)를 넘으면 임시 폴더에 줄여서 복사하고 그 model3.json 경로를 돌려준다."""
+        import json, shutil, tempfile, hashlib
+        from pathlib import Path
+        from crashlog import log, step
+        try:
+            from PIL import Image
+        except Exception:
+            return model_json
+        src = Path(model_json)
+        try:
+            mj = json.loads(src.read_text(encoding="utf-8"))
+            texs = (mj.get("FileReferences") or {}).get("Textures") or []
+            limit = min(self.SAFE_TEX, self._gl_max_texture())
+            if os.environ.get("AVATAR_FULL_TEXTURE") == "1":      # 고성능 PC 에서 원본 화질을 쓰고 싶을 때
+                limit = max(limit, 8192)
+            need = False
+            for t in texs:
+                with Image.open(src.parent / t) as im:
+                    if max(im.size) > limit:
+                        need = True
+            log(f"모델 텍스처 점검: GL 한도={self._gl_max_texture()}, 사용 한도={limit}, 축소 필요={need}")
+            if not need:
+                return model_json
+            key = hashlib.md5((str(src.resolve()) + str(src.stat().st_mtime) + str(limit)).encode()).hexdigest()[:10]
+            out = Path(tempfile.gettempdir()) / f"avatar_model_{key}"
+            dst_json = out / src.name
+            if dst_json.exists():
+                step("축소 모델 캐시 사용")
+                return str(dst_json)
+            step(f"모델 텍스처 축소 시작 -> {limit}px")
+            shutil.copytree(src.parent, out, dirs_exist_ok=True)
+            for t in texs:
+                f = out / t
+                with Image.open(f) as im:
+                    im.load()
+                    if max(im.size) > limit:
+                        k = limit / max(im.size)
+                        small = im.resize((max(1, int(im.size[0] * k)), max(1, int(im.size[1] * k))), Image.LANCZOS)
+                        small.save(f, optimize=False)
+                        log(f"텍스처 축소: {t} {im.size} -> {small.size}")
+            step("모델 텍스처 축소 완료")
+            return str(dst_json)
+        except Exception as e:
+            log(f"텍스처 축소 실패(원본으로 진행): {type(e).__name__}: {e}")
+            return model_json
+
     def _load_model(self, model_json: str):
+        from crashlog import step
+        step("모델 로드 1: live2d.init")
         live2d.init()
+        step("모델 로드 2: live2d.glInit")
         live2d.glInit()
+        step("모델 로드 3: 텍스처 점검/축소")
+        model_json = self._prepare_safe_model(model_json)
+        step("모델 로드 4: LoadModelJson (여기서 죽으면 네이티브 크래시)")
         self.model = live2d.Model()
         self.model.LoadModelJson(model_json)
+        step("모델 로드 5: Resize/설정")
         self.model.Resize(*self.size)
         self.model.SetAutoBlink(False)       # 엔진이 담당
         self.model.SetAutoBreath(False)
+        step("모델 로드 완료")
 
     def _work_area(self):
         mon = glfw.get_primary_monitor()

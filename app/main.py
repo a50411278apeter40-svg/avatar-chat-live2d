@@ -200,6 +200,11 @@ class App:
                 pass
         step("3.모션 엔진")
         self.engine = (optional("모션 엔진", lambda: MotionEngine(self.overlay.model, emap)) if self.avatar_ok else None) or NullEngine()
+        if self.avatar_ok:
+            from motion_engine import find_ad_part_ids
+            ads = find_ad_part_ids(mj) + list(self.cfg.get("hide_parts", []))
+            self.engine.hidden_parts = ads
+            log(f"숨길 파츠(광고/배너): {ads}")
 
         from bubble import Bubble
         self.bubble = Bubble(self.root)
@@ -491,6 +496,7 @@ class App:
         o, f, speaking = self.player.lip_state()           # 재생 위치 기준 입 모양
         self.engine.set_speaking(speaking or self.engine.speaking and self.player.busy)
         self.engine.update(dt)                             # SetParam (Update 이후)
+        self.engine.hide_parts()                           # 광고/배너 파츠 숨김 (Update 이후)
         if speaking:
             self.overlay.model.SetParamById("ParamMouthOpenY", float(o))   # 립싱크는 최종 덮어쓰기
         self.overlay.end_frame()                           # Draw

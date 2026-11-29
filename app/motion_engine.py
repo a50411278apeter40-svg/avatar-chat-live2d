@@ -148,11 +148,37 @@ GESTURE_NAMES = list(GESTURES.keys())
 
 
 # ------------------------------------------------------------------ 엔진
+
+# 무료 공유 모델에 흔히 들어 있는 '광고/QR 배너' 파츠를 이름으로 찾아 항상 숨긴다.
+_AD_KEYWORDS = ("广告", "廣告", "广 告", "ad.", "ads", "advert", "banner", "qrcode", "qr", "二维码", "水印", "watermark", "宣传", "公告")
+
+
+def find_ad_part_ids(model_json_path) -> list:
+    """model3.json 옆의 cdi3.json 에서 파츠 이름이 광고/배너/워터마크로 보이는 파츠 ID 를 찾는다."""
+    import json
+    from pathlib import Path
+    out = []
+    try:
+        mj = json.loads(Path(model_json_path).read_text(encoding="utf-8"))
+        cdi = (mj.get("FileReferences") or {}).get("DisplayInfo")
+        if not cdi:
+            return out
+        d = json.loads((Path(model_json_path).parent / cdi).read_text(encoding="utf-8"))
+        for p in d.get("Parts", []):
+            name = str(p.get("Name", "")).lower()
+            if any(k in name for k in _AD_KEYWORDS):
+                out.append(p["Id"])
+    except Exception:
+        pass
+    return out
+
+
 class MotionEngine:
     """model: live2d.Model (SetParamById / GetParamIds / Min/Max/Default 를 가진 객체)."""
 
     def __init__(self, model, expression_map: Optional[Dict[str, Dict]] = None):
         self.m = model
+        self.hidden_parts: list = []        # 항상 숨길 파츠 ID (광고/QR 배너 등)
         self.t = 0.0
         self.n = [Noise(s) for s in (1, 2, 3, 4, 5, 6)]
         self.range: Dict[str, Tuple[float, float, float]] = {}
@@ -228,6 +254,30 @@ class MotionEngine:
         if mn <= 0 <= mx:
             return 0.0
         return (mn + mx) / 2
+
+    def hide_parts(self):
+        """광고/배너 파츠를 투명하게 고정한다. Update() 이후 호출해야 덮어쓰이지 않는다.
+        live2d-py 의 SetPartOpacity 는 파츠 ID 문자열이 아니라 '정수 인덱스'를 받는다."""
+        if not self.hidden_parts:
+            return
+        if not hasattr(self, "_part_idx"):
+            try:
+                ids = list(self.m.GetPartIds())
+            except Exception:
+                ids = []
+            self._part_idx = [ids.index(p) for p in self.hidden_parts if p in ids]
+            self._hide_err = False
+        for i in self._part_idx:
+            try:
+                self.m.SetPartOpacity(i, 0.0)
+            except Exception as e:
+                if not self._hide_err:           # 같은 오류를 매 프레임 기록하지 않도록 한 번만
+                    self._hide_err = True
+                    try:
+                        from crashlog import log
+                        log(f"파츠 숨김 실패(index={i}): {type(e).__name__}: {e}")
+                    except Exception:
+                        pass
 
     def _set(self, pid: str, v: float):
         if pid in self.has:
