@@ -22,6 +22,17 @@ import android.widget.FrameLayout;
 import android.graphics.Color;
 import android.view.Gravity;
 import android.util.Log;
+import android.content.SharedPreferences;
+import android.text.InputType;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+import android.graphics.drawable.GradientDrawable;
+import com.live2d.demo.chat.Avatar;
+import com.live2d.demo.chat.ChatController;
 import android.os.Looper;
 
 public class MainActivity extends Activity {
@@ -56,11 +67,13 @@ public class MainActivity extends Activity {
         glSurfaceView.setRenderer(glRenderer);
         glSurfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
         setContentView(glSurfaceView);
-        // 모델 로드가 끝나기 전에는 파라미터를 건드리지 않는다 (3초 뒤 데모 시작)
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-            @Override public void run() { startDemo(); }
-        }, 3000);
+        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        buildChatUi();
         showDiag(crashFile);
+        // 모델 로드가 끝나기 전에는 파라미터를 건드리지 않는다 (3초 뒤 아바타 동작 시작)
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() { startAvatarLoop(); }
+        }, 3000);
 
         // GLSurfaceViewでタッチイベントを処理する
         glSurfaceView.setOnTouchListener(new View.OnTouchListener() {
@@ -109,6 +122,161 @@ public class MainActivity extends Activity {
 
             getWindow().getInsetsController().setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         }
+    }
+
+    // ====================================================================== 채팅 UI
+    private ChatController chat;
+    private Avatar avatar;
+    private TextView bubble;
+    private EditText input;
+    private Button sendBtn;
+    private SharedPreferences prefs;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private Runnable hideBubbleTask;
+    private boolean avatarLoopOn = false;
+
+    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+
+    private void buildChatUi() {
+        prefs = getSharedPreferences("avatar", MODE_PRIVATE);
+        final FrameLayout root = new FrameLayout(this);
+        addContentView(root, new FrameLayout.LayoutParams(-1, -1));
+
+        // 말풍선 (아바타 머리 위쪽)
+        bubble = new TextView(this);
+        bubble.setTextColor(0xFF222222); bubble.setTextSize(15f);
+        bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable bg = new GradientDrawable(); bg.setColor(0xF2FFFFFF); bg.setCornerRadius(dp(16));
+        bubble.setBackground(bg); bubble.setVisibility(View.GONE); bubble.setMaxLines(9);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        bp.topMargin = dp(48); bp.leftMargin = dp(20); bp.rightMargin = dp(20);
+        root.addView(bubble, bp);
+
+        // 하단 입력줄
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL); bar.setPadding(dp(10), dp(8), dp(10), dp(10));
+        bar.setBackgroundColor(0xB0000000);
+        input = new EditText(this);
+        input.setHint("말을 걸어 보세요"); input.setHintTextColor(0xFF999999); input.setTextColor(0xFFFFFFFF);
+        input.setSingleLine(true); input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        GradientDrawable ib = new GradientDrawable(); ib.setColor(0x33FFFFFF); ib.setCornerRadius(dp(20));
+        input.setBackground(ib); input.setPadding(dp(16), dp(8), dp(16), dp(8));
+        bar.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
+        sendBtn = new Button(this); sendBtn.setText("보내기"); sendBtn.setAllCaps(false);
+        bar.addView(sendBtn, new LinearLayout.LayoutParams(-2, -2));
+        Button menu = new Button(this); menu.setText("⋮"); menu.setAllCaps(false);
+        bar.addView(menu, new LinearLayout.LayoutParams(dp(44), -2));
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        root.addView(bar, barLp);
+
+        sendBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { submit(); } });
+        input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            public boolean onEditorAction(TextView v, int id, android.view.KeyEvent e) {
+                if (id == EditorInfo.IME_ACTION_SEND || id == EditorInfo.IME_NULL) { submit(); return true; }
+                return false;
+            }
+        });
+        menu.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showMenu(); } });
+
+        // 아바타 + 컨트롤러
+        try {
+            avatar = new Avatar(readAsset("motion_data.json"), null);
+            chat = new ChatController(this, new ChatController.Ui() {
+                public void showBubble(String t, boolean user) { showBubbleText(t, user); }
+                public void hideBubble(long ms) { scheduleHideBubble(ms); }
+                public void setBusy(boolean b) { sendBtn.setEnabled(!b); sendBtn.setText(b ? "…" : "보내기"); }
+                public void notice(String m) { Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show(); }
+            }, avatar, prefs.getString("api_key", ""), "gemini-3.5-flash");
+        } catch (Throwable e) {
+            Toast.makeText(this, "채팅을 시작하지 못했어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            JniBridgeJava.DIAG.add("채팅 초기화 실패: " + e);
+            return;
+        }
+        if (!chat.hasKey()) uiHandler.postDelayed(new Runnable() { public void run() { askApiKey(); } }, 600);
+        else if (chat.restoredCount() > 0 || chat.hasSummary()) showBubbleText("다시 만나서 반가워요! 지난 대화를 기억하고 있어요.", false);
+        else showBubbleText("안녕하세요! 말을 걸어 주세요.", false);
+        if (chat.hasKey()) scheduleHideBubble(4000);
+    }
+
+    private String readAsset(String name) throws java.io.IOException {
+        try (java.io.InputStream is = getAssets().open(name)) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[4096]; int n; while ((n = is.read(b)) > 0) bo.write(b, 0, n);
+            return bo.toString("UTF-8");
+        }
+    }
+
+    private void submit() {
+        if (chat == null) return;
+        String t = input.getText().toString().trim();
+        if (t.isEmpty()) return;
+        input.setText("");
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+        chat.ask(t);
+    }
+
+    private void showBubbleText(String text, boolean user) {
+        if (hideBubbleTask != null) uiHandler.removeCallbacks(hideBubbleTask);
+        bubble.setText(text);
+        bubble.setTextColor(user ? 0xFF1A4D8F : 0xFF222222);
+        bubble.setVisibility(View.VISIBLE);
+    }
+
+    private void scheduleHideBubble(long ms) {
+        if (hideBubbleTask != null) uiHandler.removeCallbacks(hideBubbleTask);
+        hideBubbleTask = new Runnable() { public void run() { bubble.setVisibility(View.GONE); } };
+        uiHandler.postDelayed(hideBubbleTask, ms);
+    }
+
+    private void askApiKey() {
+        final EditText e = new EditText(this);
+        e.setHint("AIza..."); e.setSingleLine(true);
+        e.setText(prefs.getString("api_key", ""));
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Gemini API 키")
+                .setMessage("aistudio.google.com/apikey 에서 무료로 발급받은 키를 붙여 넣어 주세요. 이 폰에만 저장돼요.")
+                .setView(e)
+                .setCancelable(chat != null && chat.hasKey())
+                .setPositiveButton("저장", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        String k = e.getText().toString().trim();
+                        if (k.isEmpty()) return;
+                        prefs.edit().putString("api_key", k).apply();
+                        chat.setApiKey(k);
+                        showBubbleText("키를 저장했어요. 말을 걸어 보세요!", false);
+                        scheduleHideBubble(3500);
+                    }
+                })
+                .setNegativeButton("취소", null)
+                .show();
+    }
+
+    private void showMenu() {
+        final String[] items = {"API 키 바꾸기", "대화 기억 초기화", "말 멈추기"};
+        new android.app.AlertDialog.Builder(this).setItems(items, new android.content.DialogInterface.OnClickListener() {
+            public void onClick(android.content.DialogInterface d, int which) {
+                if (which == 0) askApiKey();
+                else if (which == 1 && chat != null) { chat.resetMemory(); Toast.makeText(MainActivity.this, "대화 기억을 초기화했어요.", Toast.LENGTH_SHORT).show(); }
+                else if (which == 2 && chat != null) chat.stopSpeaking();
+            }
+        }).show();
+    }
+
+    /** 16ms 마다 아바타 파라미터를 GL 스레드로 보낸다. */
+    private void startAvatarLoop() {
+        if (avatar == null || avatarLoopOn) return;
+        avatarLoopOn = true;
+        final long[] last = { System.nanoTime() };
+        uiHandler.post(new Runnable() {
+            @Override public void run() {
+                long now = System.nanoTime();
+                final double dt = Math.min(0.05, (now - last[0]) / 1e9); last[0] = now;
+                avatar.tick(dt);                                    // 값 계산은 UI 스레드, 전송은 sink 가 처리
+                uiHandler.postDelayed(this, 16);
+            }
+        });
     }
 
     /** 폰에서 파라미터 제어가 되는지 확인하는 데모: 입을 말하듯 벌리고 고개를 살짝 흔든다. */

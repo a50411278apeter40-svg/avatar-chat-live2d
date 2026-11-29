@@ -1,0 +1,160 @@
+package com.live2d.demo.chat;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+
+/** 대화기록 저장/복원. log.jsonl(전체, 추가만) + state.json(모델에 보낼 요약+최근 대화, 원자적 교체). */
+public class ChatStore {
+    private final File dir;
+    private final File log;
+    private final File state;
+    public String summary = "";
+    public final List<GeminiClient.Message> messages = new ArrayList<>();
+
+    public static final int MAX_CHARS = 24000;      // 이 길이를 넘으면 오래된 대화를 요약으로 접는다
+    public static final int KEEP_TURNS = 4;         // 요약하지 않고 원문 유지할 최근 사용자 발화 수
+
+    public ChatStore(File dir) {
+        this.dir = dir;
+        dir.mkdirs();
+        this.log = new File(dir, "log.jsonl");
+        this.state = new File(dir, "state.json");
+    }
+
+    public synchronized void load() {
+        messages.clear();
+        summary = "";
+        try {
+            if (state.exists()) {
+                JSONObject o = new JSONObject(new String(Files.readAllBytes(state.toPath()), StandardCharsets.UTF_8));
+                summary = o.optString("summary", "");
+                JSONArray a = o.optJSONArray("messages");
+                if (a != null) for (int i = 0; i < a.length(); i++) {
+                    JSONObject m = a.getJSONObject(i);
+                    messages.add(new GeminiClient.Message(m.getString("role"), m.getString("text")));
+                }
+                normalize();
+                return;
+            }
+        } catch (Exception ignore) { /* 깨졌으면 로그에서 복구 */ }
+        recoverFromLog();
+    }
+
+    private void recoverFromLog() {
+        try {
+            if (!log.exists()) return;
+            List<String> lines = Files.readAllLines(log.toPath(), StandardCharsets.UTF_8);
+            List<GeminiClient.Message> all = new ArrayList<>();
+            for (String ln : lines) {
+                try { JSONObject m = new JSONObject(ln); all.add(new GeminiClient.Message(m.getString("role"), m.getString("text"))); }
+                catch (Exception ignore) { }
+            }
+            int from = Math.max(0, all.size() - 40);
+            messages.addAll(all.subList(from, all.size()));
+            normalize();
+        } catch (IOException ignore) { }
+    }
+
+    /** Gemini 는 'user 로 시작하고 user/model 이 번갈아' 와야 한다. 어긋난 부분을 정리한다. */
+    synchronized void normalize() {
+        List<GeminiClient.Message> out = new ArrayList<>();
+        for (GeminiClient.Message m : messages) {
+            if (m.text == null || m.text.trim().isEmpty()) continue;
+            if (out.isEmpty()) { if (!m.role.equals("user")) continue; out.add(m); continue; }
+            GeminiClient.Message last = out.get(out.size() - 1);
+            if (last.role.equals(m.role)) {      // 같은 역할이 연속이면 합친다
+                out.set(out.size() - 1, new GeminiClient.Message(m.role, last.text + "\n" + m.text));
+            } else out.add(m);
+        }
+        messages.clear();
+        messages.addAll(out);
+    }
+
+    public synchronized void add(String role, String text) {
+        messages.add(new GeminiClient.Message(role, text));
+        try (FileOutputStream f = new FileOutputStream(log, true)) {
+            f.write((new JSONObject().put("t", System.currentTimeMillis()).put("role", role).put("text", text).toString() + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignore) { }
+    }
+
+    public synchronized void save() {
+        try {
+            JSONArray a = new JSONArray();
+            for (GeminiClient.Message m : messages) a.put(new JSONObject().put("role", m.role).put("text", m.text));
+            File tmp = new File(dir, "state.json.tmp");
+            Files.write(tmp.toPath(), new JSONObject().put("summary", summary).put("messages", a).toString().getBytes(StandardCharsets.UTF_8));
+            Files.move(tmp.toPath(), state.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception ignore) { }
+    }
+
+    public synchronized int chars() {
+        int n = summary.length();
+        for (GeminiClient.Message m : messages) n += m.text.length();
+        return n;
+    }
+
+    /** 모델에 보낼 대화: 요약이 있으면 맨 앞에 요약 한 쌍(user/model)을 붙인다. */
+    public synchronized List<GeminiClient.Message> forModel() {
+        List<GeminiClient.Message> out = new ArrayList<>();
+        if (!summary.isEmpty()) {
+            out.add(new GeminiClient.Message("user", "[이전 대화 요약]\n" + summary));
+            out.add(new GeminiClient.Message("model", "네, 이전 대화 내용을 기억하고 있어요."));
+        }
+        out.addAll(messages);
+        return out;
+    }
+
+    public synchronized boolean needsSummary() {
+        int users = 0;
+        for (GeminiClient.Message m : messages) if (m.role.equals("user")) users++;
+        return chars() > MAX_CHARS && users > KEEP_TURNS;
+    }
+
+    /** 요약 대상(오래된 부분)의 텍스트와 경계 인덱스를 돌려준다. 경계는 항상 user 발화 앞이다. */
+    public synchronized int[] summaryCut() {
+        List<Integer> starts = new ArrayList<>();
+        for (int i = 0; i < messages.size(); i++) if (messages.get(i).role.equals("user")) starts.add(i);
+        if (starts.size() <= KEEP_TURNS) return new int[]{0};
+        return new int[]{starts.get(starts.size() - KEEP_TURNS)};
+    }
+
+    public synchronized String transcript(int upTo) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < upTo && i < messages.size(); i++) {
+            GeminiClient.Message m = messages.get(i);
+            String t = m.text.length() > 700 ? m.text.substring(0, 700) : m.text;
+            sb.append(m.role.equals("user") ? "사용자: " : "AI: ").append(t).append("\n");
+        }
+        return sb.toString();
+    }
+
+    public synchronized void applySummary(String newSummary, int upTo) {
+        if (newSummary == null || newSummary.trim().isEmpty() || upTo <= 0 || upTo > messages.size()) return;
+        summary = newSummary.length() > 3500 ? newSummary.substring(newSummary.length() - 3500) : newSummary;
+        List<GeminiClient.Message> rest = new ArrayList<>(messages.subList(upTo, messages.size()));
+        messages.clear();
+        messages.addAll(rest);
+        normalize();
+        save();
+    }
+
+    /** 응답을 못 받았을 때 마지막 사용자 발화를 기록(상태)에서 뺀다. 로그에는 남는다. */
+    public synchronized void removeLastIfUser() {
+        if (!messages.isEmpty() && messages.get(messages.size() - 1).role.equals("user")) messages.remove(messages.size() - 1);
+    }
+
+    public synchronized void clear() {
+        summary = "";
+        messages.clear();
+        save();
+    }
+}

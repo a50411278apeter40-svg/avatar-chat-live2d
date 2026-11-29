@@ -504,6 +504,17 @@ void LAppMinimumModel::ClearOverride(const char* paramId)
 void LAppMinimumModel::ApplyOverrides()
 {
     if (_model == nullptr) return;   // 모델이 아직 만들어지지 않았으면 건너뜀
+
+    // 모델에 포함된 광고/QR 배너 파츠(Part31 = "广告.png")를 항상 투명하게 한다
+    {
+        static const char* kHiddenParts[] = { "Part31" };
+        for (const char* pid : kHiddenParts)
+        {
+            const CubismIdHandle id = CubismFramework::GetIdManager()->GetId(pid);
+            const csmInt32 idx = _model->GetPartIndex(id);
+            if (idx >= 0) _model->SetPartOpacity(idx, 0.0f);
+        }
+    }
     std::lock_guard<std::mutex> lk(_overrideMutex);
     for (auto& kv : _overrides)
     {
