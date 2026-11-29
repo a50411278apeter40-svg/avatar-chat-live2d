@@ -6,11 +6,17 @@
     <!-- Gemini API 호출에 필요 (공식 샘플에는 없던 권한) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 음성인식 버튼 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- 안드로이드 11+ : TextToSpeech 가 설치된 음성 엔진을 찾으려면 필요 -->
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <!-- 안드로이드 11+ : SpeechRecognizer 가 음성인식 서비스를 찾으려면 필요 -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
 

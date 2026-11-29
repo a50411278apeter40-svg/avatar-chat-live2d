@@ -23,7 +23,18 @@ public class GeminiClient {
     public static class Message {
         public final String role;           // "user" | "model"
         public final String text;
-        public Message(String role, String text) { this.role = role; this.text = text; }
+        /** 있으면 text 대신 이 파트 배열을 그대로 보낸다(함수 호출/응답, thoughtSignature 등 원본 보존). */
+        public final JSONArray rawParts;
+        public Message(String role, String text) { this.role = role; this.text = text; this.rawParts = null; }
+        public Message(String role, JSONArray rawParts) { this.role = role; this.text = ""; this.rawParts = rawParts; }
+    }
+
+    /** 도구를 포함한 한 번의 모델 호출 결과. */
+    public static class Turn {
+        public final String text;                 // 모델이 말한 글(태그 포함)
+        public final JSONArray modelParts;        // 모델 응답의 파트 원본(함수 호출이 있으면 그대로 다음 요청에 넣는다)
+        public final java.util.List<JSONObject> calls = new java.util.ArrayList<>();   // {name,args,id}
+        Turn(String text, JSONArray parts) { this.text = text; this.modelParts = parts; }
     }
 
     private final String apiKey;
@@ -46,16 +57,29 @@ public class GeminiClient {
 
     /** 요청 본문 생성 (테스트 가능하도록 분리). */
     static String buildBody(String systemPrompt, List<Message> history, double temperature) throws JSONException {
+        return buildBody(systemPrompt, history, temperature, null);
+    }
+
+    static String buildBody(String systemPrompt, List<Message> history, double temperature, List<Tool> tools) throws JSONException {
         JSONObject body = new JSONObject();
         body.put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", systemPrompt))));
         JSONArray contents = new JSONArray();
         for (Message m : history) {
-            contents.put(new JSONObject()
-                    .put("role", m.role)
-                    .put("parts", new JSONArray().put(new JSONObject().put("text", m.text))));
+            JSONArray parts = m.rawParts != null ? m.rawParts : new JSONArray().put(new JSONObject().put("text", m.text));
+            contents.put(new JSONObject().put("role", m.role).put("parts", parts));
         }
         body.put("contents", contents);
         body.put("generationConfig", new JSONObject().put("temperature", temperature));
+        if (tools != null && !tools.isEmpty()) {
+            JSONArray decls = new JSONArray();
+            for (Tool t : tools) {
+                JSONObject d = new JSONObject().put("name", t.name()).put("description", t.description());
+                JSONObject p = t.parameters();
+                if (p != null && p.optJSONObject("properties") != null && p.optJSONObject("properties").length() > 0) d.put("parameters", p);
+                decls.put(d);
+            }
+            body.put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", decls)));
+        }
         return body.toString();
     }
 
@@ -129,6 +153,156 @@ public class GeminiClient {
             current = null;
             if (c != null) c.disconnect();
         }
+    }
+
+
+    /**
+     * 도구를 쓸 수 있는 스트리밍 호출 한 번. 텍스트 조각은 listener 로 바로 흘리고,
+     * 응답의 파트 원본(함수 호출·thoughtSignature 포함)을 모아 Turn 으로 돌려준다.
+     * 함수 호출이 있으면 turn.calls 가 비어 있지 않다.
+     */
+    public Turn streamTurn(String systemPrompt, List<Message> history, List<Tool> tools, Listener l) throws IOException {
+        cancelled = false;
+        HttpURLConnection c = null;
+        try {
+            URL url = new URL(baseUrl + "/v1beta/models/" + model + ":streamGenerateContent?alt=sse");
+            c = (HttpURLConnection) url.openConnection();
+            current = c;
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(90000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setRequestProperty("x-goog-api-key", apiKey);
+            byte[] bytes;
+            try { bytes = buildBody(systemPrompt, history, 0.9, tools).getBytes(StandardCharsets.UTF_8); }
+            catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
+            try (OutputStream os = c.getOutputStream()) { os.write(bytes); }
+            int code = c.getResponseCode();
+            if (code != 200) throw new IOException(friendlyError(code, readAll(c.getErrorStream())));
+
+            StringBuilder text = new StringBuilder();
+            JSONArray parts = new JSONArray();
+            Turn[] holder = new Turn[1];
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (cancelled) break;
+                    if (!line.startsWith("data:")) continue;
+                    String json = line.substring(5).trim();
+                    if (json.isEmpty() || json.equals("[DONE]")) continue;
+                    JSONObject o;
+                    try { o = new JSONObject(json); } catch (JSONException e) { continue; }
+                    JSONArray cands = o.optJSONArray("candidates");
+                    if (cands == null || cands.length() == 0) {
+                        JSONObject fb = o.optJSONObject("promptFeedback");
+                        if (fb != null && fb.has("blockReason")) throw new IOException("안전 정책 때문에 답할 수 없는 요청이에요. (" + fb.optString("blockReason") + ")");
+                        continue;
+                    }
+                    JSONObject content = cands.getJSONObject(0).optJSONObject("content");
+                    if (content == null) continue;
+                    JSONArray ps = content.optJSONArray("parts");
+                    if (ps == null) continue;
+                    for (int i = 0; i < ps.length(); i++) {
+                        JSONObject part = ps.getJSONObject(i);
+                        if (part.optBoolean("thought", false) && !part.has("functionCall")) { parts.put(part); continue; }   // 생각 요약은 말하지 않되 보존
+                        parts.put(part);
+                        if (part.has("text") && !part.optBoolean("thought", false)) {
+                            String t = part.optString("text", "");
+                            if (!t.isEmpty()) { text.append(t); if (l != null) l.onToken(t); }
+                        }
+                    }
+                }
+            } catch (JSONException e) {
+                throw new IOException("응답을 읽지 못했어요: " + e.getMessage());
+            }
+            Turn turn = new Turn(text.toString(), mergeTextParts(parts));
+            for (int i = 0; i < turn.modelParts.length(); i++) {
+                JSONObject part = turn.modelParts.optJSONObject(i);
+                if (part != null && part.has("functionCall")) {
+                    JSONObject fc = part.optJSONObject("functionCall");
+                    if (fc != null) turn.calls.add(fc);
+                }
+            }
+            return turn;
+        } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
+            throw new IOException("인터넷에 연결할 수 없어요. 네트워크를 확인해 주세요.");
+        } finally {
+            current = null;
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 스트리밍으로 잘게 나뉜 텍스트 파트를 이어 붙인다. 서명(thoughtSignature)이 달린 파트와 함수 호출 파트는 그대로 둔다. */
+    static JSONArray mergeTextParts(JSONArray parts) throws IOException {
+        try {
+            JSONArray out = new JSONArray();
+            JSONObject pending = null;
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject p = parts.getJSONObject(i);
+                boolean plain = p.has("text") && !p.optBoolean("thought", false) && !p.has("functionCall");
+                if (plain) {
+                    if (pending != null) {
+                        pending.put("text", pending.getString("text") + p.getString("text"));
+                        // 뒤 조각에 서명이 붙어 오면 합친 파트가 그 서명을 갖도록 한다
+                        for (java.util.Iterator<String> it = p.keys(); it.hasNext(); ) { String k = it.next(); if (!k.equals("text")) pending.put(k, p.get(k)); }
+                    } else pending = new JSONObject(p.toString());
+                } else {
+                    if (pending != null) { out.put(pending); pending = null; }
+                    out.put(p);
+                }
+            }
+            if (pending != null) out.put(pending);
+            return out;
+        } catch (JSONException e) { throw new IOException("응답 정리 실패: " + e.getMessage()); }
+    }
+
+    /**
+     * 도구 호출 루프: 모델이 함수를 부르면 실행해서 결과를 돌려주고, 최종 텍스트가 나올 때까지 반복(최대 maxRounds).
+     * history 는 호출 도중 새로 생긴 모델/함수응답 메시지가 추가된 채로 남는다(호출자가 저장).
+     */
+    public String runWithTools(String systemPrompt, List<Message> history, List<Tool> tools, int maxRounds,
+                               Listener l, ToolObserver obs) throws IOException {
+        StringBuilder all = new StringBuilder();
+        java.util.Map<String, Tool> byName = new java.util.HashMap<>();
+        for (Tool t : tools) byName.put(t.name(), t);
+        for (int round = 0; round < maxRounds; round++) {
+            Turn turn = streamTurn(systemPrompt, history, tools, l);
+            all.append(turn.text);
+            if (turn.calls.isEmpty()) return all.toString();
+            // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가
+            history.add(new Message("model", turn.modelParts));
+            JSONArray responses = new JSONArray();
+            for (JSONObject fc : turn.calls) {
+                String name = fc.optString("name");
+                JSONObject args = fc.optJSONObject("args"); if (args == null) args = new JSONObject();
+                if (obs != null) obs.onToolStart(name, args);
+                String result;
+                Tool t = byName.get(name);
+                if (t == null) result = "오류: 알 수 없는 도구 '" + name + "'";
+                else {
+                    try { result = t.run(args); }
+                    catch (Throwable e) { result = "오류: " + e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage()); }
+                }
+                if (result == null) result = "";
+                if (result.length() > 12000) result = result.substring(0, 12000) + "\n...(너무 길어 잘렸어요)";
+                if (obs != null) obs.onToolEnd(name, result);
+                try {
+                    JSONObject fr = new JSONObject().put("name", name)
+                            .put("response", new JSONObject().put(result.startsWith("오류") ? "error" : "result", result));
+                    if (fc.has("id")) fr.put("id", fc.getString("id"));
+                    responses.put(new JSONObject().put("functionResponse", fr));
+                } catch (JSONException e) { throw new IOException("도구 결과를 만들지 못했어요"); }
+            }
+            history.add(new Message("user", responses));
+            if (cancelled) break;
+        }
+        return all.toString();
+    }
+
+    public interface ToolObserver {
+        void onToolStart(String name, JSONObject args);
+        void onToolEnd(String name, String result);
     }
 
     static String friendlyError(int code, String body) {

@@ -33,6 +33,14 @@ import android.widget.Toast;
 import android.graphics.drawable.GradientDrawable;
 import com.live2d.demo.chat.Avatar;
 import com.live2d.demo.chat.ChatController;
+import com.live2d.demo.chat.VoiceInput;
+import com.live2d.demo.chat.tools.BrowserTools;
+import com.live2d.demo.chat.tools.SystemTools;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.webkit.WebSettings;
 import android.os.Looper;
 
 public class MainActivity extends Activity {
@@ -134,12 +142,19 @@ public class MainActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private Runnable hideBubbleTask;
     private boolean avatarLoopOn = false;
+    private VoiceInput voice;
+    private Button micBtn;
+    private WebView browser;
+    private FrameLayout browserPanel;
+    private FrameLayout rootLayout;
+    private static final int REQ_MIC = 71;
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
 
     private void buildChatUi() {
         prefs = getSharedPreferences("avatar", MODE_PRIVATE);
         final FrameLayout root = new FrameLayout(this);
+        rootLayout = root;
         addContentView(root, new FrameLayout.LayoutParams(-1, -1));
 
         // 말풍선 (아바타 머리 위쪽)
@@ -163,6 +178,8 @@ public class MainActivity extends Activity {
         GradientDrawable ib = new GradientDrawable(); ib.setColor(0x33FFFFFF); ib.setCornerRadius(dp(20));
         input.setBackground(ib); input.setPadding(dp(16), dp(8), dp(16), dp(8));
         bar.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
+        micBtn = new Button(this); micBtn.setText("🎤"); micBtn.setAllCaps(false);
+        bar.addView(micBtn, new LinearLayout.LayoutParams(dp(52), -2));
         sendBtn = new Button(this); sendBtn.setText("보내기"); sendBtn.setAllCaps(false);
         bar.addView(sendBtn, new LinearLayout.LayoutParams(-2, -2));
         Button menu = new Button(this); menu.setText("⋮"); menu.setAllCaps(false);
@@ -187,12 +204,15 @@ public class MainActivity extends Activity {
                 public void hideBubble(long ms) { scheduleHideBubble(ms); }
                 public void setBusy(boolean b) { sendBtn.setEnabled(!b); sendBtn.setText(b ? "…" : "보내기"); }
                 public void notice(String m) { Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show(); }
-            }, avatar, prefs.getString("api_key", ""), "gemini-3.5-flash");
+            }, avatar, prefs.getString("api_key", ""), "gemini-3.5-flash", browserHost(), systemInfo());
         } catch (Throwable e) {
             Toast.makeText(this, "채팅을 시작하지 못했어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
             JniBridgeJava.DIAG.add("채팅 초기화 실패: " + e);
             return;
         }
+        setupVoice();
+        micBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { toggleMic(); } });
+        micBtn.setOnLongClickListener(new View.OnLongClickListener() { public boolean onLongClick(View v) { switchVoiceLang(); return true; } });
         if (!chat.hasKey()) uiHandler.postDelayed(new Runnable() { public void run() { askApiKey(); } }, 600);
         else if (chat.restoredCount() > 0 || chat.hasSummary()) showBubbleText("다시 만나서 반가워요! 지난 대화를 기억하고 있어요.", false);
         else showBubbleText("안녕하세요! 말을 걸어 주세요.", false);
@@ -262,6 +282,104 @@ public class MainActivity extends Activity {
                 else if (which == 2 && chat != null) chat.stopSpeaking();
             }
         }).show();
+    }
+
+    // ---------------------------------------------------------------- 음성인식 버튼
+    private void setupVoice() {
+        voice = new VoiceInput(this, new VoiceInput.Callback() {
+            public void onPartial(String text) { input.setText(text); input.setSelection(text.length()); }
+            public void onResult(String text) { input.setText(""); if (chat != null) { showBubbleText(text, true); chat.ask(text); } }
+            public void onError(String msg) { Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show(); }
+            public void onStateChanged(boolean listening) { micBtn.setText(listening ? "⏺" : "🎤"); }
+        });
+    }
+
+    private void toggleMic() {
+        if (voice == null) return;
+        if (voice.isListening()) { voice.stop(); return; }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        if (chat != null) chat.stopSpeaking();           // AI 말소리가 마이크로 들어가지 않게 먼저 멈춘다
+        voice.start();
+    }
+
+    private void switchVoiceLang() {
+        if (voice == null) return;
+        boolean ko = voice.language().startsWith("ko");
+        voice.setLanguage(ko ? "en-US" : "ko-KR");
+        Toast.makeText(this, ko ? "음성인식: English" : "음성인식: 한국어", Toast.LENGTH_SHORT).show();
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        if (code == REQ_MIC) {
+            if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) toggleMic();
+            else Toast.makeText(this, "마이크 권한이 없으면 음성으로 말할 수 없어요.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // ---------------------------------------------------------------- 브라우저(WebView) 도구용
+    private BrowserTools.Host browserHost() {
+        return new BrowserTools.Host() {
+            public WebView webView() { return ensureBrowser(); }
+            public void showBrowser(boolean visible) { if (browserPanel != null) browserPanel.setVisibility(visible ? View.VISIBLE : View.GONE); else if (visible) { ensureBrowser(); browserPanel.setVisibility(View.VISIBLE); } }
+        };
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private WebView ensureBrowser() {
+        if (browser != null) return browser;
+        browserPanel = new FrameLayout(this);
+        browserPanel.setBackgroundColor(0xFFFFFFFF);
+        browser = new WebView(this);
+        WebSettings st = browser.getSettings();
+        st.setJavaScriptEnabled(true); st.setDomStorageEnabled(true); st.setLoadWithOverviewMode(true);
+        browser.setWebViewClient(new WebViewClient());
+        browserPanel.addView(browser, new FrameLayout.LayoutParams(-1, -1));
+        Button close = new Button(this); close.setText("닫기"); close.setAllCaps(false);
+        close.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { browserPanel.setVisibility(View.GONE); } });
+        browserPanel.addView(close, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, (int) (getResources().getDisplayMetrics().heightPixels * 0.62), Gravity.TOP);
+        lp.bottomMargin = dp(60);
+        rootLayout.addView(browserPanel, lp);
+        browserPanel.setVisibility(View.GONE);
+        return browser;
+    }
+
+    // ---------------------------------------------------------------- 기기 정보(system_status 도구)
+    private SystemTools.Info systemInfo() {
+        return new SystemTools.Info() {
+            public String battery() {
+                android.content.Intent i = registerReceiver(null, new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+                if (i == null) return "알 수 없음";
+                int lv = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1), sc = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+                int st = i.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
+                boolean ch = st == android.os.BatteryManager.BATTERY_STATUS_CHARGING || st == android.os.BatteryManager.BATTERY_STATUS_FULL;
+                return (lv * 100 / Math.max(1, sc)) + "%" + (ch ? " (충전 중)" : "");
+            }
+            public String memory() {
+                android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo(); am.getMemoryInfo(mi);
+                return String.format(java.util.Locale.US, "사용 %.1fGB / 전체 %.1fGB", (mi.totalMem - mi.availMem) / 1e9, mi.totalMem / 1e9);
+            }
+            public String storage() {
+                android.os.StatFs sf = new android.os.StatFs(getFilesDir().getAbsolutePath());
+                return String.format(java.util.Locale.US, "여유 %.1fGB / 전체 %.1fGB", sf.getAvailableBytes() / 1e9, sf.getTotalBytes() / 1e9);
+            }
+            public String network() {
+                try {
+                    android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                    android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork());
+                    if (nc == null) return "연결 없음";
+                    if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return "Wi-Fi";
+                    if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) return "모바일 데이터";
+                    return "연결됨";
+                } catch (Throwable e) { return "알 수 없음"; }
+            }
+            public String device() { return Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE; }
+        };
     }
 
     /** 16ms 마다 아바타 파라미터를 GL 스레드로 보낸다. */

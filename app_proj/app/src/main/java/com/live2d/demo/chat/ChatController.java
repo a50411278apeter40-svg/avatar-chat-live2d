@@ -3,23 +3,27 @@ package com.live2d.demo.chat;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
-import android.speech.tts.TextToSpeech;
-import android.speech.tts.UtteranceProgressListener;
+
+import com.live2d.demo.chat.tools.AvatarTools;
+import com.live2d.demo.chat.tools.BrowserTools;
+import com.live2d.demo.chat.tools.FileTools;
+import com.live2d.demo.chat.tools.SystemTools;
+import com.live2d.demo.chat.tools.WebTools;
+
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.InputStream;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
-/** 입력 -> Gemini 스트리밍 -> 문장별 동작+TTS+말풍선. 모든 UI 콜백은 메인 스레드에서 호출된다. */
+/** 입력 -> Gemini(도구 호출 포함) 스트리밍 -> 문장별 동작 + edge-tts 읽기 + 말풍선. 모든 UI 콜백은 메인 스레드에서 호출된다. */
 public class ChatController {
     public interface Ui {
-        void showBubble(String text, boolean user);     // 말풍선 텍스트(스트리밍 중 계속 갱신)
+        void showBubble(String text, boolean user);
         void hideBubble(long afterMs);
         void setBusy(boolean busy);
-        void notice(String msg);                         // 오류/안내(토스트 같은 짧은 문구)
+        void notice(String msg);
     }
 
     private final Context ctx;
@@ -29,31 +33,43 @@ public class ChatController {
     private final Avatar avatar;
     private final String systemPrompt;
     private final String model;
+    private final List<Tool> tools = new ArrayList<>();
+    private final Speaker speaker;
     private GeminiClient client;
     private volatile String apiKey;
-
-    private TextToSpeech tts;
-    private volatile boolean ttsReady = false;
-    private final ArrayDeque<StreamParser.Segment> speakQueue = new ArrayDeque<>();
-    private boolean speaking = false;
-    private int utterSeq = 0;
-    private volatile boolean streamDone = true;
-    private volatile boolean cancelled = false;
     private Thread worker;
+    private volatile boolean cancelled = false;
+    private volatile boolean streamDone = true;
+    private boolean speaking = false;
     private final StringBuilder bubbleText = new StringBuilder();
+    private final java.util.ArrayDeque<StreamParser.Segment> pendingActions = new java.util.ArrayDeque<>();
 
-    public ChatController(Context ctx, Ui ui, Avatar avatar, String apiKey, String model) throws Exception {
+    public ChatController(Context ctx, Ui ui, Avatar avatar, String apiKey, String model,
+                          BrowserTools.Host browserHost, SystemTools.Info sysInfo) throws Exception {
         this.ctx = ctx.getApplicationContext();
-        this.ui = ui;
-        this.avatar = avatar;
-        this.apiKey = apiKey;
-        this.model = model;
+        this.ui = ui; this.avatar = avatar; this.apiKey = apiKey; this.model = model;
         this.systemPrompt = readAsset("system_prompt.txt");
         this.store = new ChatStore(new File(ctx.getFilesDir(), "history"));
         this.store.load();
-        initTts();
+
+        // ---- 도구 등록 (데스크톱과 같은 이름): 실패한 그룹은 건너뛰고 앱은 계속 동작
+        File work = new File(ctx.getFilesDir(), "workspace");
+        tools.addAll(FileTools.build(work));
+        tools.addAll(WebTools.build());
+        tools.addAll(SystemTools.build(sysInfo));
+        tools.addAll(AvatarTools.build(avatar, new AvatarTools.Dispatcher() { public void post(Runnable r) { main.post(r); } }));
+        if (browserHost != null) tools.addAll(BrowserTools.build(browserHost));
+
+        this.speaker = new Speaker(ctx, "ko-KR-SunHiNeural", "+0%", new Speaker.Listener() {
+            @Override public void onSpeakStart(String text, boolean usedEdge) { avatar.setSpeaking(true); }
+            @Override public void onMouth(float open) { avatar.setMouth(open); }
+            @Override public void onSegmentEnd() { avatar.setMouth(0f); speaking = false; onSegmentSpoken(); }
+            @Override public void onAllDone() { speaking = false; avatar.setSpeaking(false); maybeIdle(); }
+            @Override public void onNotice(String msg) { ChatController.this.ui.notice(msg); }
+        });
     }
 
+    public int toolCount() { return tools.size(); }
     public boolean hasKey() { return apiKey != null && !apiKey.trim().isEmpty(); }
     public void setApiKey(String k) { this.apiKey = k == null ? "" : k.trim(); }
     public int restoredCount() { return store.messages.size(); }
@@ -68,38 +84,6 @@ public class ChatController {
         }
     }
 
-    // ---------------------------------------------------------------- TTS (안드로이드 내장, 키 불필요)
-    private void initTts() {
-        tts = new TextToSpeech(ctx, new TextToSpeech.OnInitListener() {
-            @Override public void onInit(int status) {
-                if (status != TextToSpeech.SUCCESS) { ttsReady = false; return; }
-                int r = tts.setLanguage(Locale.KOREAN);
-                ttsReady = (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED);
-                tts.setSpeechRate(1.05f);
-                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                    @Override public void onStart(String id) { main.post(new Runnable() { public void run() { avatar.setSpeaking(true); } }); }
-                    @Override public void onDone(String id) { main.post(new Runnable() { public void run() { onSegmentSpoken(); } }); }
-                    @Override public void onError(String id) { main.post(new Runnable() { public void run() { onSegmentSpoken(); } }); }
-                    @Override public void onRangeStart(String id, final int start, final int end, int frame) {
-                        // 음성 진행 위치마다 입을 한 번 크게 열어 음절 리듬을 만든다 (TTS 는 오디오 샘플을 주지 않는다)
-                        main.post(new Runnable() { public void run() { pulseMouth(end - start); } });
-                    }
-                });
-            }
-        });
-    }
-
-    private long lastPulse = 0;
-    private void pulseMouth(int len) {
-        avatar.setMouth(0.55f + Math.min(0.35f, len * 0.06f));
-        lastPulse = System.nanoTime();
-        main.postDelayed(new Runnable() { public void run() {
-            if (System.nanoTime() - lastPulse > 70_000_000L) avatar.setMouth(0.12f);
-        } }, 90);
-    }
-
-    public boolean ttsAvailable() { return ttsReady; }
-
     // ---------------------------------------------------------------- 대화
     public void ask(final String userText) {
         if (userText == null || userText.trim().isEmpty()) return;
@@ -113,7 +97,8 @@ public class ChatController {
         ui.showBubble(userText, true);
         store.add("user", userText);
         avatar.setExpression("thinking", 0.5);
-        final List<GeminiClient.Message> hist = store.forModel();
+        final List<GeminiClient.Message> hist = new ArrayList<>(store.forModel());
+        final int startSize = hist.size();
         client = new GeminiClient(apiKey, model);
         final StreamParser parser = new StreamParser();
         final StringBuilder full = new StringBuilder();
@@ -122,11 +107,17 @@ public class ChatController {
             @Override public void run() {
                 String err = null;
                 try {
-                    client.stream(systemPrompt, hist, new GeminiClient.Listener() {
+                    client.runWithTools(systemPrompt, hist, tools, 10, new GeminiClient.Listener() {
                         @Override public void onToken(String t) {
                             full.append(t);
                             for (final StreamParser.Segment s : parser.feed(t)) enqueue(s);
                         }
+                    }, new GeminiClient.ToolObserver() {
+                        @Override public void onToolStart(final String name, JSONObject args) {
+                            // 도구가 도는 동안 말풍선에 진행 상황을 보여 준다
+                            main.post(new Runnable() { public void run() { if (!speaking) ui.showBubble(toolLabel(name), false); } });
+                        }
+                        @Override public void onToolEnd(String name, String result) { }
                     });
                     for (StreamParser.Segment s : parser.flush()) enqueue(s);
                 } catch (Exception e) {
@@ -140,50 +131,36 @@ public class ChatController {
         worker.start();
     }
 
-    private void enqueue(final StreamParser.Segment s) {
-        main.post(new Runnable() { public void run() {
-            if (cancelled) return;
-            speakQueue.add(s);
-            if (!speaking) speakNext();
-        } });
-    }
-
-    private void speakNext() {
-        StreamParser.Segment s = speakQueue.poll();
-        if (s == null) { speaking = false; avatar.setSpeaking(false); maybeIdle(); return; }
-        speaking = true;
-        for (StreamParser.Action a : s.actions) avatar.run(a);          // 이 문장을 읽기 시작하는 순간 동작 실행
-        if (s.text.isEmpty()) { onSegmentSpoken(); return; }
-        if (bubbleText.length() > 0) bubbleText.append(' ');
-        bubbleText.append(s.text);
-        ui.showBubble(bubbleText.toString(), false);
-        if (ttsReady) {
-            avatar.setSpeaking(true);
-            tts.speak(s.text, TextToSpeech.QUEUE_FLUSH, null, "u" + (++utterSeq));
-        } else {
-            // 음성 엔진이 없으면 글자 수에 비례해 입만 움직이다가 다음 문장으로 (소리는 없음)
-            avatar.setSpeaking(true);
-            final int ms = Math.max(900, s.text.length() * 120);
-            final long until = System.nanoTime() + ms * 1_000_000L;
-            final Runnable[] r = new Runnable[1];
-            r[0] = new Runnable() { public void run() {
-                if (cancelled) return;
-                if (System.nanoTime() >= until) { onSegmentSpoken(); return; }
-                avatar.setMouth((float) (0.3 + 0.3 * Math.abs(Math.sin(System.nanoTime() / 1.4e8))));
-                main.postDelayed(this, 40);
-            } };
-            main.post(r[0]);
+    static String toolLabel(String name) {
+        switch (name) {
+            case "google_search": case "duckduckgo_search": return "검색하는 중…";
+            case "wikipedia": return "백과사전을 찾는 중…";
+            case "arxiv": return "논문을 찾는 중…";
+            case "navigate_browser": case "click_element": case "extract_text": case "extract_hyperlinks": case "get_elements": return "웹페이지를 보는 중…";
+            case "read_file": case "write_file": case "list_directory": case "file_search": case "copy_file": case "move_file": case "file_delete": return "파일을 다루는 중…";
+            case "system_status": return "폰 상태를 확인하는 중…";
+            default: return "처리하는 중…";
         }
     }
 
-    private void onSegmentSpoken() {
-        if (cancelled) return;
-        avatar.setMouth(0f);
-        speakNext();
+    private void enqueue(final StreamParser.Segment s) {
+        main.post(new Runnable() { public void run() {
+            if (cancelled) return;
+            for (StreamParser.Action a : s.actions) avatar.run(a);          // 이 문장 시작 시점에 동작 실행
+            if (s.text.isEmpty()) return;
+            if (bubbleText.length() > 0) bubbleText.append(' ');
+            bubbleText.append(s.text);
+            ui.showBubble(bubbleText.toString(), false);
+            speaking = true;
+            avatar.setSpeaking(true);
+            speaker.enqueue(s.text);
+        } });
     }
 
+    private void onSegmentSpoken() { /* 문장 끝: 다음 문장은 Speaker 가 이어서 처리 */ }
+
     private void maybeIdle() {
-        if (streamDone && speakQueue.isEmpty() && !speaking) {
+        if (streamDone && !speaker.isBusy()) {
             avatar.setExpression("neutral", 1.0);
             ui.hideBubble(5000);
         }
@@ -203,11 +180,10 @@ public class ChatController {
             store.save();
             maybeSummarizeAsync();
         } else if (error != null) {
-            // 응답이 없으니 방금 사용자 발화를 기록에서 빼서 'user 연속' 상태를 막는다
             store.removeLastIfUser();
             store.save();
         }
-        if (!speaking && speakQueue.isEmpty()) maybeIdle();
+        if (!speaker.isBusy()) maybeIdle();
     }
 
     private void maybeSummarizeAsync() {
@@ -223,26 +199,27 @@ public class ChatController {
                         + "반드시 보존: 사용자 이름/선호/약속/목표, 진행 중인 일, 중요한 결정. 버려도 됨: 인사, 잡담. 간결한 항목으로 최대 3000자. 요약문만 출력.";
                 String out = new GeminiClient(apiKey, model).stream(sys, h, null);
                 store.applySummary(out, cut);
-            } catch (Exception ignore) { /* 실패하면 원문을 그대로 두고 다음 턴에 다시 시도 */ }
+            } catch (Exception ignore) { }
         } }, "summarizer").start();
     }
 
     public void stopSpeaking() {
         cancelled = true;
-        speakQueue.clear();
-        speaking = false;
-        if (tts != null) tts.stop();
+        speaker.stop();
         if (client != null) client.cancel();
+        speaking = false;
         avatar.setSpeaking(false);
         cancelled = false;
     }
+
+    public boolean isSpeaking() { return speaker.isBusy() || (worker != null && worker.isAlive()); }
 
     public void resetMemory() { store.clear(); }
 
     public void shutdown() {
         cancelled = true;
         if (client != null) client.cancel();
-        if (tts != null) { tts.stop(); tts.shutdown(); }
+        speaker.shutdown();
         store.save();
     }
 }
