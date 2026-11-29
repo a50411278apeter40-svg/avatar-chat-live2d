@@ -56,7 +56,10 @@ public class MainActivity extends Activity {
         glSurfaceView.setRenderer(glRenderer);
         glSurfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
         setContentView(glSurfaceView);
-        startDemo();
+        // 모델 로드가 끝나기 전에는 파라미터를 건드리지 않는다 (3초 뒤 데모 시작)
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() { startDemo(); }
+        }, 3000);
         showDiag(crashFile);
 
         // GLSurfaceViewでタッチイベントを処理する

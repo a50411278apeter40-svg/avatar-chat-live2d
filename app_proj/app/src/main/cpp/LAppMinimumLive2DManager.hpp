@@ -30,6 +30,8 @@ public:
     * @return  クラスのインスタンス
     */
     static LAppMinimumLive2DManager* GetInstance();
+    /** 이미 만들어졌을 때만 돌려준다(없으면 nullptr). 초기화 전에 모델을 로드시키지 않기 위해 JNI 에서 사용. */
+    static LAppMinimumLive2DManager* PeekInstance();
 
     /**
     * @brief   クラスのインスタンス（シングルトン）を解放する。

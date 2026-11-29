@@ -178,7 +178,7 @@ extern "C"
     JNIEXPORT void JNICALL
     Java_com_live2d_demo_JniBridgeJava_nativeSetParam(JNIEnv *env, jclass type, jstring id, jfloat value)
     {
-        LAppMinimumLive2DManager* mgr = LAppMinimumLive2DManager::GetInstance();
+        LAppMinimumLive2DManager* mgr = LAppMinimumLive2DManager::PeekInstance();
         if (!mgr || !mgr->GetModel()) return;
         const char* c = env->GetStringUTFChars(id, nullptr);
         mgr->GetModel()->SetOverride(c, value);
@@ -188,7 +188,7 @@ extern "C"
     JNIEXPORT void JNICALL
     Java_com_live2d_demo_JniBridgeJava_nativeClearParam(JNIEnv *env, jclass type, jstring id)
     {
-        LAppMinimumLive2DManager* mgr = LAppMinimumLive2DManager::GetInstance();
+        LAppMinimumLive2DManager* mgr = LAppMinimumLive2DManager::PeekInstance();
         if (!mgr || !mgr->GetModel()) return;
         const char* c = env->GetStringUTFChars(id, nullptr);
         mgr->GetModel()->ClearOverride(c);

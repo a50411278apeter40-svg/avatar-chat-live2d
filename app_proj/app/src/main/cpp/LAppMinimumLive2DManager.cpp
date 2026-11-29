@@ -35,6 +35,11 @@ LAppMinimumLive2DManager* LAppMinimumLive2DManager::GetInstance()
     return s_instance;
 }
 
+LAppMinimumLive2DManager* LAppMinimumLive2DManager::PeekInstance()
+{
+    return s_instance;
+}
+
 void LAppMinimumLive2DManager::ReleaseInstance()
 {
     if (s_instance)

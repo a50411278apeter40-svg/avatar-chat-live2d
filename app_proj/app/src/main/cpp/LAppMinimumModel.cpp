@@ -497,6 +497,7 @@ void LAppMinimumModel::ClearOverride(const char* paramId)
 
 void LAppMinimumModel::ApplyOverrides()
 {
+    if (_model == nullptr) return;   // 모델이 아직 만들어지지 않았으면 건너뜀
     std::lock_guard<std::mutex> lk(_overrideMutex);
     for (auto& kv : _overrides)
     {
