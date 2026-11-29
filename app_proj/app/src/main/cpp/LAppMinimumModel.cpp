@@ -122,6 +122,12 @@ void LAppMinimumModel::SetupModel()
     JniBridgeC::Trace("1.SetupModel 시작: model3.json 로드");
     // モデルの設定データをJsonファイルから読み込み
     LoadAssets(_modelDirName + ".model3.json", [=](Csm::csmByte* buffer, Csm::csmSizeInt bufferSize) { _modelJson = new Csm::CubismModelSettingJson(buffer, bufferSize); });
+    if (_modelJson == nullptr)
+    {
+        JniBridgeC::ReportDiag("모델 설정 파일(model3.json)을 읽지 못해 중단");
+        _updating = false;
+        return;
+    }
     JniBridgeC::Trace("2.moc3 로드");
     // モデルの設定データからモデルデータを読み込み
     LoadAssets(_modelJson->GetModelFileName(), [=](Csm::csmByte* buffer, Csm::csmSizeInt bufferSize) { LoadModel(buffer, bufferSize); });

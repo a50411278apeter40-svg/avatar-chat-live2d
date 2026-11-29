@@ -108,6 +108,6 @@ private:
     *@brief モデルデータのディレクトリ名
     * このディレクトリ名と同名の.model3.jsonを読み込む
     */
-    const Csm::csmChar* _modelDirectoryName = "Hiyori";
+    const Csm::csmChar* _modelDirectoryName = "Mahiro";
     std::string _currentModelDirectory; ///< 現在のモデルのディレクトリ
 };
