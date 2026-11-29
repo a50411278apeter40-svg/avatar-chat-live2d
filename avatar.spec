@@ -19,15 +19,15 @@ for name in ("whisper-small", "whisper-base"):
 _st_cache = os.environ.get("SUPERTONIC_CACHE_DIR") or os.path.expanduser("~/.cache/supertonic3")
 if not os.path.isdir(os.path.join(_st_cache, "onnx")):
     try:            # 빌드 머신에 모델이 없으면 여기서 받아 둔다(최초 1회, 약 385MB)
-        print("supertonic3 모델을 내려받습니다:", _st_cache)
+        print("[spec] downloading supertonic3 model to:", _st_cache)
         from supertonic import TTS as _STDownload
         _STDownload(auto_download=True)
     except Exception as _e:
-        print("경고: supertonic3 모델 준비 실패:", type(_e).__name__, _e)
+        print("[spec] WARN supertonic3 model prepare failed:", type(_e).__name__, _e)
 if os.path.isdir(_st_cache):
     datas += [(_st_cache, "supertonic3")]
 else:
-    print("경고: supertonic3 모델 캐시를 찾지 못했습니다:", _st_cache)
+    print("[spec] WARN supertonic3 cache not found:", _st_cache)
 
 # Playwright 브라우저(Chromium, headless=False 용 풀 크로미움 + ffmpeg)를 exe 안에 포함한다.
 # headless shell 은 쓰지 않으므로 제외해 용량을 줄인다.
