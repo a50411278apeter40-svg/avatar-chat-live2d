@@ -32,6 +32,7 @@ public class Speaker {
 
     private static class Item {
         final String text; Future<EdgeTts.Clip> clip;
+        Future<float[]> pcm;             // Supertonic(로컬 신경망) 결과: 44.1kHz 모노
         Item(String t) { text = t; }
     }
 
@@ -50,7 +51,8 @@ public class Speaker {
     private boolean notifiedFallback = false;
     private int edgeFailures = 0;
     /** 기본은 기기(구글/삼성) 신경망 음성. edge-tts 는 기기 음성이 없거나 실패할 때만 쓴다. */
-    private final boolean preferDevice = true;
+    private final SupertonicTts supertonic;   // exe 와 같은 로컬 TTS
+    private final boolean preferDevice = false;
     private int utterSeq = 0;
     private int speakingUtterances = 0;
 
@@ -58,6 +60,9 @@ public class Speaker {
         this.ctx = ctx.getApplicationContext();
         this.edge = new EdgeTts(voice, rate, "+0Hz");
         this.l = l;
+        this.supertonic = new SupertonicTts(ctx, "F1");
+        // 모델이 없으면 첫 사용 때 내려받는다(약 385MB, 1회). 미리 백그라운드로 준비한다.
+        pool.execute(new Runnable() { public void run() { supertonic.prepare(); } });
         initFallbackTts();
     }
 
@@ -85,15 +90,18 @@ public class Speaker {
 
     public void enqueue(final String text) {
         if (text == null || text.trim().isEmpty()) return;
-        if (preferDevice && ttsReady) {          // 기기 음성으로 바로 말한다(네트워크 불필요, 사람에 가까운 신경망 음성)
-            speakWithDevice(text.trim());
-            return;
-        }
         final Item it = new Item(text.trim());
         final int gen = generation;
         // 다음 문장을 미리 합성 시작 (재생 중이어도 병렬로 받아 둔다)
+        it.pcm = pool.submit(new java.util.concurrent.Callable<float[]>() {
+            @Override public float[] call() { return supertonic.synth(it.text); }
+        });
         it.clip = pool.submit(new java.util.concurrent.Callable<EdgeTts.Clip>() {
-            @Override public EdgeTts.Clip call() { return edge.synth(it.text); }
+            @Override public EdgeTts.Clip call() {
+                // Supertonic 이 성공하면 edge-tts 는 쓰지 않는다(불필요한 네트워크 호출 방지)
+                try { if (it.pcm.get() != null) return null; } catch (Throwable ignore) { }
+                return edge.synth(it.text);
+            }
         });
         queue.add(it);
         if (!playing) playNext(gen);
@@ -133,15 +141,20 @@ public class Speaker {
         // 합성 결과를 백그라운드에서 기다린 뒤 메인에서 재생
         pool.execute(new Runnable() {
             @Override public void run() {
+                float[] pcm = null;
+                try { pcm = it.pcm.get(40, java.util.concurrent.TimeUnit.SECONDS); } catch (Throwable ignore) { }
                 EdgeTts.Clip c = null;
-                try { c = it.clip.get(20, java.util.concurrent.TimeUnit.SECONDS); } catch (Throwable ignore) { }
-                final EdgeTts.Clip clip = c;
-                main.post(new Runnable() { public void run() { if (gen == generation) startItem(it, clip); } });
+                if (pcm == null) { try { c = it.clip.get(20, java.util.concurrent.TimeUnit.SECONDS); } catch (Throwable ignore) { } }
+                final float[] fpcm = pcm; final EdgeTts.Clip clip = c;
+                main.post(new Runnable() { public void run() { if (gen == generation) startItem(it, fpcm, clip); } });
             }
         });
     }
 
-    private void startItem(Item it, EdgeTts.Clip clip) {
+    private void startItem(Item it, float[] pcm, EdgeTts.Clip clip) {
+        if (pcm != null && pcm.length > 0) {
+            try { playPcm(it.text, pcm); return; } catch (Throwable e) { /* 실패하면 아래 폴백 */ }
+        }
         if (clip != null && clip.mp3 != null && clip.mp3.length > 0) {
             edgeFailures = 0;
             try { playMp3(it.text, clip); return; } catch (Throwable e) { /* 재생 실패 -> 폴백 */ }
@@ -189,6 +202,57 @@ public class Speaker {
             }
         });
     }
+
+    /** Supertonic 파형(44.1kHz float)을 AudioTrack 으로 재생하며, 진폭으로 입 모양을 만든다. */
+    private void playPcm(String text, final float[] wav) throws Exception {
+        releasePlayer();
+        final int sr = 44100;
+        final short[] pcm16 = new short[wav.length];
+        for (int i = 0; i < wav.length; i++) {
+            float v = Math.max(-1f, Math.min(1f, wav[i]));
+            pcm16[i] = (short) (v * 32767f);
+        }
+        // 20ms 창의 음량을 미리 구해 둔다(재생 위치 -> 입 벌림)
+        final int hop = sr / 50;
+        final float[] env = new float[(pcm16.length + hop - 1) / hop];
+        for (int k = 0; k < env.length; k++) {
+            int s0 = k * hop, s1 = Math.min(pcm16.length, s0 + hop);
+            double sum = 0;
+            for (int i = s0; i < s1; i++) sum += (double) pcm16[i] * pcm16[i];
+            env[k] = s1 > s0 ? (float) Math.min(1.0, Math.sqrt(sum / (s1 - s0)) / 9000.0) : 0f;
+        }
+        final android.media.AudioTrack track = new android.media.AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(new android.media.AudioFormat.Builder()
+                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr).setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(android.media.AudioTrack.MODE_STATIC).setBufferSizeInBytes(pcm16.length * 2)
+                .build();
+        audioTrack = track;
+        track.write(pcm16, 0, pcm16.length);
+        final int gen = generation;
+        final long startNanos = System.nanoTime();
+        track.setPlaybackPositionUpdateListener(new android.media.AudioTrack.OnPlaybackPositionUpdateListener() {
+            @Override public void onMarkerReached(android.media.AudioTrack t) { }
+            @Override public void onPeriodicNotification(android.media.AudioTrack t) { }
+        });
+        l.onSpeakStart(text, true);
+        track.play();
+        android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+            @Override public void doFrame(long frameTimeNanos) {
+                if (gen != generation || audioTrack != track) return;
+                long played = System.nanoTime() - startNanos;
+                int idx = (int) (played / 20_000_000L);
+                if (idx >= env.length) { l.onMouth(0f); try { track.stop(); track.release(); } catch (Throwable ignored) { } audioTrack = null; segmentEnded(); return; }
+                l.onMouth(env[idx]);
+                android.view.Choreographer.getInstance().postFrameCallback(this);
+            }
+        });
+    }
+
+    private android.media.AudioTrack audioTrack;
 
     private void speakWithDeviceTts(String text) {
         l.onSpeakStart(text, false);
