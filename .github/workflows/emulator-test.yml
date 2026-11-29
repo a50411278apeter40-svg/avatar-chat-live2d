@@ -1,0 +1,72 @@
+name: Emulator Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "unused"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  emulator:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - name: KVM 활성화
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: 최신 apk 내려받기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh release list --repo ${{ github.repository }} --limit 20 --json tagName,createdAt \
+                --jq '[.[] | select(.tagName|startswith("apk-"))] | sort_by(.createdAt) | reverse | .[0].tagName')
+          echo "apk release: $TAG"
+          gh release download "$TAG" --repo ${{ github.repository }} --pattern Avatar.apk --dir .
+
+      - name: 에뮬레이터 실행 및 로그 수집
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          force-avd-creation: true
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb wait-for-device
+            adb install -r Avatar.apk
+            adb logcat -c
+            adb shell am start -W -n com.live2d.demo/.MainActivity
+            sleep 20
+            adb shell pidof com.live2d.demo || echo "프로세스 없음(크래시)"
+            adb logcat -d -v threadtime > logcat_full.txt
+            adb logcat -d -b crash -v threadtime > logcat_crash.txt || true
+            adb exec-out screencap -p > screen_after.png || true
+            adb shell run-as com.live2d.demo cat files/native_trace.txt > native_trace.txt 2>&1 || true
+
+      - name: 로그 요약
+        if: always()
+        run: |
+          cat logcat_crash.txt 2>/dev/null | head -80
+          cat native_trace.txt 2>/dev/null
+          grep -E "AndroidRuntime|DEBUG|libc|FATAL|SIGSEGV|Fatal signal|com.live2d|DIAG" logcat_full.txt 2>/dev/null | head -120
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-logs
+          path: |
+            logcat_full.txt
+            logcat_crash.txt
+            screen_after.png
+            native_trace.txt
