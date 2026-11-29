@@ -1,4 +1,4 @@
-"""무료·무제한 TTS (edge-tts, API 키 불필요) + 립싱크 타임라인 생성.
+"""무료·무제한 TTS (Supertonic 3 로컬 ONNX 신경망, 기본) + edge-tts 폴백 + 립싱크 타임라인 생성.
 
 한 문장을 합성하면 SpokenClip(PCM + 단어 경계 + 립싱크 트랙)을 돌려준다.
 - 단어 경계(WordBoundary)를 받을 수 있으면 오디오 분석과 융합해 음절 리듬을 맞춘다.
@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -64,11 +65,88 @@ async def _fetch(text: str, voice: str, rate: str, pitch: str, boundary: str, ti
     return bytes(buf), words
 
 
+
+# ---------------------------------------------------------------- Supertonic 3 (로컬 ONNX, API 키 불필요)
+class SupertonicEngine:
+    """수퍼톤 Supertonic 3: 기기 안에서 도는 99M ONNX TTS. 31개 언어(한국어 포함), 네트워크·키 불필요.
+
+    edge-tts 보다 사람에 가까운 목소리이고, 오프라인에서도 동작한다.
+    단어 경계 타임스탬프는 제공하지 않으므로 립싱크는 오디오 진폭 분석(analyze)으로 만든다.
+    """
+
+    SAMPLE_RATE_OUT = 44100          # 모델 출력
+    def __init__(self, voice_name: str = "F1"):
+        self.voice_name = voice_name
+        self._tts = None
+        self._style = None
+        self.last_error: Optional[str] = None
+
+    def warmup(self) -> bool:
+        """모델 로드(첫 합성에 3~4초 걸리는 것을 앱 시작 시 미리 해 둔다)."""
+        try:
+            # exe(onefile) 안에 번들된 모델을 쓰도록 캐시 경로를 지정한다(없으면 기본 ~/.cache 로 내려받는다).
+            import sys as _sys
+            if getattr(_sys, "frozen", False) and hasattr(_sys, "_MEIPASS"):
+                bundled = os.path.join(_sys._MEIPASS, "supertonic3")
+                if os.path.isdir(bundled):
+                    os.environ.setdefault("SUPERTONIC_CACHE_DIR", bundled)
+            from supertonic import TTS as _ST
+            self._tts = _ST(auto_download=True)
+            self._style = self._tts.get_voice_style(voice_name=self.voice_name)
+            return True
+        except Exception as e:
+            self.last_error = f"supertonic 로드 실패: {type(e).__name__}: {e}"
+            return False
+
+    @staticmethod
+    def _to_pcm24k(wav) -> np.ndarray:
+        """모델 출력(44.1kHz float)을 24kHz int16 모노로 변환한다."""
+        a = np.asarray(wav, dtype=np.float32).reshape(-1)
+        if a.size == 0:
+            return np.zeros(0, dtype=np.int16)
+        peak = float(np.max(np.abs(a)))
+        if peak > 1.5:                      # int16 스케일로 나온 경우
+            a = a / 32768.0
+        elif peak > 0:
+            a = a / max(1.0, peak)
+        n_out = int(round(a.size * SAMPLE_RATE / SupertonicEngine.SAMPLE_RATE_OUT))
+        if n_out <= 0:
+            return np.zeros(0, dtype=np.int16)
+        x_old = np.linspace(0.0, 1.0, a.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        res = np.interp(x_new, x_old, a)
+        return np.clip(res * 32767.0, -32768, 32767).astype(np.int16)
+
+    def synth(self, text: str) -> Optional["SpokenClip"]:
+        if self._tts is None and not self.warmup():
+            return None
+        self.last_error = None
+        try:
+            wav, _dur = self._tts.synthesize(text, voice_style=self._style, lang="ko")
+        except Exception as e:
+            self.last_error = f"supertonic 합성 실패: {type(e).__name__}: {e}"
+            return None
+        pcm = self._to_pcm24k(wav)
+        if pcm.size < SAMPLE_RATE // 10:
+            self.last_error = "supertonic: 오디오가 너무 짧음"
+            return None
+        return SpokenClip(text=text, pcm=pcm, track=analyze(pcm, SAMPLE_RATE),
+                          voice=f"supertonic:{self.voice_name}", words=[], used_word_boundary=False)
+
+
 class TTS:
-    def __init__(self, voice: str = KO_VOICES[0], rate: str = "+0%", pitch: str = "+0Hz"):
+    def __init__(self, voice: str = KO_VOICES[0], rate: str = "+0%", pitch: str = "+0Hz",
+                 engine: str = "supertonic", supertonic_voice: str = "F1"):
         self.voice, self.rate, self.pitch = voice, rate, pitch
         self._loop = asyncio.new_event_loop()
         self.last_error: Optional[str] = None
+        self.engine = (engine or "supertonic").lower()
+        self.supertonic = SupertonicEngine(supertonic_voice) if self.engine == "supertonic" else None
+
+    def warmup(self) -> None:
+        """무거운 엔진(로컬 신경망)을 미리 올려 첫 문장 지연을 없앤다."""
+        if self.supertonic is not None:
+            self.supertonic.warmup()
 
     def synth(self, text: str) -> Optional[SpokenClip]:
         """실패하면 None (호출 측은 말풍선만 표시하면 된다)."""
@@ -76,6 +154,11 @@ class TTS:
         if not text:
             return None
         self.last_error = None
+        if self.supertonic is not None:
+            clip = self.supertonic.synth(text)
+            if clip is not None:
+                return clip
+            self.last_error = self.supertonic.last_error    # 실패하면 아래 edge-tts 로 폴백
         for voice in pick_voices(text, self.voice)[:4]:
             for boundary in ("WordBoundary", "SentenceBoundary"):
                 for attempt in range(2):

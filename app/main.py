@@ -58,6 +58,7 @@ DEFAULT_CFG = {
     "stt_model": "auto",            # auto | small | base
     "mic_on_start": False, "overlay_mode": "auto", "width": 300, "height": 420,
     "latency_ms": 60, "tts_rate": "+0%", "persona": "",
+    "tts_engine": "supertonic", "supertonic_voice": "F1",
 }
 
 
@@ -223,13 +224,21 @@ class App:
 
         def _mk_tts():
             from tts import TTS
-            return TTS(voice=self.cfg["voice"], rate=self.cfg["tts_rate"])
+            return TTS(voice=self.cfg["voice"], rate=self.cfg["tts_rate"],
+                       engine=self.cfg.get("tts_engine", "supertonic"),
+                       supertonic_voice=self.cfg.get("supertonic_voice", "F1"))
 
         def _mk_player():
             from player import Player
             return Player(latency_ms=int(self.cfg["latency_ms"]))
 
         self.tts = optional("TTS(음성 합성)", _mk_tts) or NullTTS()
+        try:   # 로컬 신경망 모델은 첫 합성에 3~4초 걸리므로 백그라운드에서 미리 올린다
+            if hasattr(self.tts, "warmup"):
+                import threading
+                threading.Thread(target=self.tts.warmup, daemon=True).start()
+        except Exception:
+            pass
         self.player = optional("오디오 재생", _mk_player) or NullPlayer()
         self.audio_ok = not isinstance(self.player, NullPlayer)
         self.player.set_callbacks(on_start=lambda c: self.events.put(("clip_start", c)),
