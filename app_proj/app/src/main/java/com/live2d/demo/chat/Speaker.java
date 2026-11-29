@@ -49,6 +49,10 @@ public class Speaker {
     private boolean ttsReady = false;
     private boolean notifiedFallback = false;
     private int edgeFailures = 0;
+    /** 기본은 기기(구글/삼성) 신경망 음성. edge-tts 는 기기 음성이 없거나 실패할 때만 쓴다. */
+    private final boolean preferDevice = true;
+    private int utterSeq = 0;
+    private int speakingUtterances = 0;
 
     public Speaker(Context ctx, String voice, String rate, Listener l) {
         this.ctx = ctx.getApplicationContext();
@@ -61,12 +65,15 @@ public class Speaker {
         tts = new TextToSpeech(ctx, new TextToSpeech.OnInitListener() {
             @Override public void onInit(int status) {
                 if (status == TextToSpeech.SUCCESS) {
+                    tts.setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
                     int r = tts.setLanguage(Locale.KOREAN);
                     ttsReady = r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED;
                     tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override public void onStart(String id) { }
-                        @Override public void onDone(String id) { main.post(new Runnable() { public void run() { segmentEnded(); } }); }
-                        @Override public void onError(String id) { main.post(new Runnable() { public void run() { segmentEnded(); } }); }
+                        @Override public void onDone(String id) { main.post(new Runnable() { public void run() { deviceUtteranceEnded(); } }); }
+                        @Override public void onError(String id) { main.post(new Runnable() { public void run() { deviceUtteranceEnded(); } }); }
                         @Override public void onRangeStart(String id, final int s, final int e, int f) {
                             main.post(new Runnable() { public void run() { pulse(e - s); } });
                         }
@@ -78,6 +85,10 @@ public class Speaker {
 
     public void enqueue(final String text) {
         if (text == null || text.trim().isEmpty()) return;
+        if (preferDevice && ttsReady) {          // 기기 음성으로 바로 말한다(네트워크 불필요, 사람에 가까운 신경망 음성)
+            speakWithDevice(text.trim());
+            return;
+        }
         final Item it = new Item(text.trim());
         final int gen = generation;
         // 다음 문장을 미리 합성 시작 (재생 중이어도 병렬로 받아 둔다)
@@ -88,7 +99,31 @@ public class Speaker {
         if (!playing) playNext(gen);
     }
 
-    public boolean isBusy() { return playing || !queue.isEmpty(); }
+    public boolean isBusy() { return playing || !queue.isEmpty() || speakingUtterances > 0; }
+
+    /** 기기 내장 TTS 로 한 문장을 말한다. 문장은 큐로 이어 붙인다. */
+    private void speakWithDevice(String text) {
+        final int gen = generation;
+        final String id = "u" + (++utterSeq);
+        speakingUtterances++;
+        l.onSpeakStart(text, false);
+        int r = tts.speak(text, TextToSpeech.QUEUE_ADD, null, id);
+        if (r != TextToSpeech.SUCCESS) {         // 기기 음성 실패 -> edge-tts 로
+            speakingUtterances = Math.max(0, speakingUtterances - 1);
+            ttsReady = false;
+            enqueueEdge(text);
+        }
+    }
+
+    private void enqueueEdge(final String text) {
+        final Item it = new Item(text.trim());
+        final int gen = generation;
+        it.clip = pool.submit(new java.util.concurrent.Callable<EdgeTts.Clip>() {
+            @Override public EdgeTts.Clip call() { return edge.synth(it.text); }
+        });
+        queue.add(it);
+        if (!playing) playNext(gen);
+    }
 
     private void playNext(final int gen) {
         if (gen != generation) return;
@@ -190,6 +225,13 @@ public class Speaker {
     }
 
     /** 말을 즉시 멈추고 큐를 비운다. */
+    private void deviceUtteranceEnded() {
+        speakingUtterances = Math.max(0, speakingUtterances - 1);
+        l.onMouth(0f);
+        l.onSegmentEnd();
+        if (speakingUtterances == 0 && queue.isEmpty() && !playing) l.onAllDone();
+    }
+
     public void stop() {
         generation++;
         queue.clear();
