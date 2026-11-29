@@ -178,6 +178,16 @@ class App:
             messagebox.showerror("Avatar Chat", "models 폴더에서 *.model3.json 을 찾지 못했습니다.")
             sys.exit(1)
         self.model_json = mj
+        # GL 컨텍스트가 켜지기 '전에' 네이티브 확장(numpy, PyOpenGL 의 numpy 핸들러)을 미리 올려 둔다.
+        # Wine/Winlator 에서는 컨텍스트가 켜진 뒤 처음 하는 import 가 치명 예외로 즉사한 사례가 있다.
+        step("1b.네이티브 확장 사전 로드: numpy")
+        try:
+            import numpy  # noqa: F401
+            step("1c.사전 로드: PyOpenGL numpy 핸들러")
+            from OpenGL.arrays import numpymodule  # noqa: F401
+            step("1d.사전 로드 완료")
+        except Exception as e:
+            log(f"사전 로드 실패(계속 진행): {type(e).__name__}: {e}")
         step("2.오버레이(OpenGL) 창 생성 시도")
         self.overlay = optional("오버레이(OpenGL 아바타 창)",
                                 lambda: Overlay(mj, size=(self.cfg["width"], self.cfg["height"]), mode=self.cfg["overlay_mode"]))

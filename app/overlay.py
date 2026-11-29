@@ -160,10 +160,19 @@ class Overlay:
     SAFE_TEX = 4096
 
     def _gl_max_texture(self) -> int:
+        """GL_MAX_TEXTURE_SIZE 를 읽는다. PyOpenGL 의 glGetIntegerv 는 결과 변환 때 numpy 를 '그 자리에서 처음' import 하는데,
+        Wine/Winlator 에서는 GL 컨텍스트가 켜진 상태의 그 import 가 네이티브 치명 예외(0x80000100)로 즉사한다(파이썬 except 로 못 잡음).
+        그래서 numpy 를 거치지 않고 opengl32 의 glGetIntegerv 를 ctypes 로 직접 부른다."""
         try:
-            from OpenGL.GL import glGetIntegerv, GL_MAX_TEXTURE_SIZE
-            v = int(glGetIntegerv(GL_MAX_TEXTURE_SIZE))
-            return v if v > 0 else 2048
+            import ctypes
+            GL_MAX_TEXTURE_SIZE = 0x0D33
+            lib = ctypes.WinDLL("opengl32") if os.name == "nt" else ctypes.CDLL("libGL.so.1")
+            fn = lib.glGetIntegerv
+            fn.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
+            fn.restype = None
+            v = ctypes.c_int(0)
+            fn(GL_MAX_TEXTURE_SIZE, ctypes.byref(v))
+            return v.value if v.value > 0 else 2048
         except Exception:
             return 2048
 
