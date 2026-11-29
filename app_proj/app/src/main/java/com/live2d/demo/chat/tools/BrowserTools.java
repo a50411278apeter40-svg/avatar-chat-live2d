@@ -29,7 +29,9 @@ public final class BrowserTools {
         void showBrowser(boolean visible);
     }
 
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static Handler mainHandler;
+    /** 메인 스레드 핸들러는 처음 쓸 때 만든다(클래스 로드만으로 안드로이드 API 를 건드리지 않기 위해). */
+    private static synchronized Handler MAIN() { if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper()); return mainHandler; }
 
     interface UiTask<T> { T run(WebView w) throws Exception; }
 
@@ -37,7 +39,7 @@ public final class BrowserTools {
         final AtomicReference<T> res = new AtomicReference<>();
         final AtomicReference<Throwable> err = new AtomicReference<>();
         final CountDownLatch latch = new CountDownLatch(1);
-        MAIN.post(new Runnable() { public void run() {
+        MAIN().post(new Runnable() { public void run() {
             try { res.set(task.run(host.webView())); } catch (Throwable e) { err.set(e); } finally { latch.countDown(); }
         } });
         if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) throw new Exception("브라우저가 응답하지 않아요(시간 초과)");
@@ -49,7 +51,7 @@ public final class BrowserTools {
     static String eval(final Host host, final String js, long timeoutMs) throws Exception {
         final AtomicReference<String> out = new AtomicReference<>();
         final CountDownLatch latch = new CountDownLatch(1);
-        MAIN.post(new Runnable() { public void run() {
+        MAIN().post(new Runnable() { public void run() {
             host.webView().evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
                 @Override public void onReceiveValue(String v) { out.set(v); latch.countDown(); }
             });

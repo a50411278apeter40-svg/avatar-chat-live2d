@@ -18,7 +18,10 @@ public abstract class Schema implements Tool {
             // 형식: "이름:타입:설명" 또는 "이름:타입:설명:required"
             for (String s : paramSpec) {
                 String[] p = s.split(":", 4);
-                props.put(p[0], new JSONObject().put("type", p[1]).put("description", p.length > 2 ? p[2] : ""));
+                JSONObject prop = new JSONObject().put("type", p[1]).put("description", p.length > 2 ? p[2] : "");
+                // Gemini 는 array 타입에 원소 타입(items)이 꼭 있어야 한다. 없으면 요청 전체가 400 으로 거절된다.
+                if (p[1].equals("array")) prop.put("items", new JSONObject().put("type", "string"));
+                props.put(p[0], prop);
                 if (p.length > 3 && p[3].equals("required")) req.put(p[0]);
             }
         } catch (JSONException e) { throw new RuntimeException(e); }

@@ -56,6 +56,9 @@ public class GeminiClient {
     }
 
     /** 요청 본문 생성 (테스트 가능하도록 분리). */
+    /** 테스트용: 도구 선언이 들어간 실제 요청 본문. */
+    public static String buildBodyForTest(String sys, List<Message> h, List<Tool> tools) throws JSONException { return buildBody(sys, h, 0.9, tools); }
+
     static String buildBody(String systemPrompt, List<Message> history, double temperature) throws JSONException {
         return buildBody(systemPrompt, history, temperature, null);
     }
