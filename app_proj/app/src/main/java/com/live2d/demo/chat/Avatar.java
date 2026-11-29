@@ -13,130 +13,179 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 표정/제스처/립싱크를 파라미터 값으로 바꿔 네이티브(JNI)에 전달한다.
- * 데스크톱 motion_engine 의 정의(motion_data.json)를 그대로 쓴다. 호출은 UI 스레드에서 16ms 마다 tick() 한다.
+ * 표정/제스처/립싱크를 파라미터 값으로 바꿔 네이티브(JNI)에 전달한다. 데스크톱 motion_engine 의 정의(motion_data.json)를 쓴다.
+ * 매 프레임(16ms) 실행되므로 tick() 은 객체를 새로 만들지 않는다(GC 일시정지가 프레임 끊김의 원인이 되기 때문):
+ *  - 파라미터 이름은 시작 시 정수 인덱스로 등록하고, 값은 float[] 에 누적한다.
+ *  - 제스처 키프레임은 시작 시 double[] 로 미리 변환해 둔다.
+ *  - 네이티브로는 틱당 한 번 배치로 보낸다(JNI 호출과 문자열 변환 횟수를 줄이기 위해).
  */
 public class Avatar {
-    /** 파라미터를 네이티브로 보내는 통로 (테스트에서 가짜로 바꿀 수 있다). */
+    /** 이름 하나씩 보내는 통로(테스트·호환용). */
     public interface Sink { void set(String id, float v); }
 
-    private final Sink sink;
-    private final Map<String, Map<String, Double>> expressions = new HashMap<>();
-    private final Map<String, JSONObject> gestures = new HashMap<>();
+    /** 한 틱의 모든 값을 한 번에 보내는 통로. ids[i] 의 값이 vals[i], 유효한 개수는 n. */
+    public interface BatchSink { void set(String[] ids, float[] vals, int n); }
 
-    // 표정: 목표값과 현재값을 스프링처럼 부드럽게 따라간다
-    private final Map<String, Double> exprTarget = new HashMap<>();
-    private final Map<String, Double> exprCur = new HashMap<>();
+    private final BatchSink batch;
 
-    private static class Active { JSONObject def; double t; double inten; }
-    private final List<Active> active = new ArrayList<>();
+    // ---- 파라미터 인덱스 -------------------------------------------------------------
+    private final Map<String, Integer> index = new HashMap<>();
+    private final List<String> names = new ArrayList<>();
+    private String[] idArr;
+    private float[] outArr;
+    private double[] sum;
 
-    private volatile float mouth = 0f;          // 0~1, 말하는 동안 외부에서 갱신
+    private int idx(String name) {
+        Integer i = index.get(name);
+        if (i == null) { i = names.size(); index.put(name, i); names.add(name); }
+        return i;
+    }
+
+    // ---- 표정 -------------------------------------------------------------------------
+    private static class Expr { int[] p; double[] v; double eyeOpen = 1.0, mouthBase = 0.0, shiftX = 0.0, shiftY = 0.0; }
+    private final Map<String, Expr> expressions = new HashMap<>();
+    private double[] exprTarget, exprCur;                 // 파라미터 인덱스별 목표/현재(표정이 건드리는 것만 의미)
+    private double eyeOpenTarget = 1.0, eyeOpenCur = 1.0, mouthBaseTarget = 0.0, mouthBaseCur = 0.0;
+    private double shiftXTarget = 0, shiftYTarget = 0, shiftXCur = 0, shiftYCur = 0;
+    private double blinkT = -1, nextBlink = 2.5;
+
+    // ---- 제스처 -----------------------------------------------------------------------
+    private static class Gesture { String name; double dur; int[] p; double[] times; double[][] vals; }   // vals[k][j]: 키 k 의 파라미터 j 값
+    private final Map<String, Gesture> gestures = new HashMap<>();
+    private static class Active { Gesture g; double t; double inten; }
+    private final Active[] active = new Active[8];
+    private int activeN = 0;
+
+    // ---- 외부 상태 --------------------------------------------------------------------
+    private volatile float mouth = 0f;
     private volatile boolean speaking = false;
     private double clock = 0;
 
+    private final int iBreath, iAngleX, iAngleZ, iBodyX, iEyeBallX, iEyeBallY, iEyeLOpen, iEyeROpen, iMouthOpen;
+
     public Avatar(String motionDataJson, Sink sink) throws JSONException {
-        this.sink = sink != null ? sink : new Sink() { public void set(String id, float v) { JniBridgeJava.nativeSetParam(id, v); } };
+        this(motionDataJson, sink == null ? null : wrap(sink), true);
+    }
+
+    public Avatar(String motionDataJson, BatchSink batch) throws JSONException {
+        this(motionDataJson, batch, true);
+    }
+
+    /** 실제 앱에서 쓰는 생성자: 값을 JNI 배치로 네이티브에 보낸다. */
+    public static Avatar forDevice(String motionDataJson) throws JSONException {
+        return new Avatar(motionDataJson, (BatchSink) null, true);
+    }
+
+    private static BatchSink wrap(final Sink s) {
+        return new BatchSink() { public void set(String[] ids, float[] v, int n) { for (int i = 0; i < n; i++) s.set(ids[i], v[i]); } };
+    }
+
+    private Avatar(String motionDataJson, BatchSink b, boolean internal) throws JSONException {
+        this.batch = b != null ? b : new BatchSink() {
+            public void set(String[] ids, float[] v, int n) { JniBridgeJava.nativeSetParams(ids, v, n); }
+        };
+        iBreath = idx("ParamBreath"); iAngleX = idx("ParamAngleX"); iAngleZ = idx("ParamAngleZ"); iBodyX = idx("ParamBodyAngleX");
+        iEyeBallX = idx("ParamEyeBallX"); iEyeBallY = idx("ParamEyeBallY"); iEyeLOpen = idx("ParamEyeLOpen"); iEyeROpen = idx("ParamEyeROpen");
+        iMouthOpen = idx("ParamMouthOpenY");
         JSONObject root = new JSONObject(motionDataJson);
         JSONObject ex = root.getJSONObject("expressions");
         for (Iterator<String> it = ex.keys(); it.hasNext(); ) {
-            String name = it.next(); JSONObject o = ex.getJSONObject(name); Map<String, Double> m = new HashMap<>();
+            String name = it.next(); JSONObject o = ex.getJSONObject(name);
+            Expr e = new Expr(); List<Integer> ps = new ArrayList<>(); List<Double> vs = new ArrayList<>();
             for (Iterator<String> k = o.keys(); k.hasNext(); ) {
                 String p = k.next(); Object v = o.get(p);
-                if (p.equals("eyeShift") && v instanceof JSONArray) {        // 시선 방향 (x, y)
-                    JSONArray ar = (JSONArray) v;
-                    m.put("eyeShiftX", ar.getDouble(0)); m.put("eyeShiftY", ar.getDouble(1));
-                } else if (v instanceof Number) m.put(p, ((Number) v).doubleValue());
-                // 그 밖의 숫자가 아닌 값은 무시 (앱이 죽지 않게)
+                if (p.equals("eyeShift") && v instanceof JSONArray) { e.shiftX = ((JSONArray) v).getDouble(0); e.shiftY = ((JSONArray) v).getDouble(1); }
+                else if (p.equals("eyeOpen") && v instanceof Number) e.eyeOpen = ((Number) v).doubleValue();
+                else if (p.equals("mouthBase") && v instanceof Number) e.mouthBase = ((Number) v).doubleValue();
+                else if (v instanceof Number) { ps.add(idx(p)); vs.add(((Number) v).doubleValue()); }
             }
-            expressions.put(name, m);
+            e.p = new int[ps.size()]; e.v = new double[ps.size()];
+            for (int i = 0; i < e.p.length; i++) { e.p[i] = ps.get(i); e.v[i] = vs.get(i); }
+            expressions.put(name, e);
         }
         JSONObject g = root.getJSONObject("gestures");
-        for (Iterator<String> it = g.keys(); it.hasNext(); ) { String name = it.next(); gestures.put(name, g.getJSONObject(name)); }
+        for (Iterator<String> it = g.keys(); it.hasNext(); ) {
+            String name = it.next(); JSONObject def = g.getJSONObject(name); JSONArray keys = def.getJSONArray("keys");
+            Gesture gs = new Gesture(); gs.name = name; gs.dur = def.getDouble("dur");
+            java.util.LinkedHashSet<String> pn = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < keys.length(); i++) { JSONObject o = keys.getJSONArray(i).getJSONObject(1); for (Iterator<String> k = o.keys(); k.hasNext(); ) { String p = k.next(); if (p.startsWith("Param")) pn.add(p); } }
+            gs.p = new int[pn.size()]; int j = 0; List<String> pl = new ArrayList<>(pn); for (String p : pl) gs.p[j++] = idx(p);
+            gs.times = new double[keys.length()]; gs.vals = new double[keys.length()][pl.size()];
+            for (int i = 0; i < keys.length(); i++) {
+                JSONArray kf = keys.getJSONArray(i); gs.times[i] = kf.getDouble(0); JSONObject o = kf.getJSONObject(1);
+                for (int q = 0; q < pl.size(); q++) gs.vals[i][q] = o.has(pl.get(q)) ? o.getDouble(pl.get(q)) : 0.0;
+            }
+            gestures.put(name, gs);
+        }
+        int n = names.size();
+        idArr = names.toArray(new String[0]); outArr = new float[n]; sum = new double[n];
+        exprTarget = new double[n]; exprCur = new double[n];
         setExpression("neutral", 1.0);
     }
 
     public boolean hasExpression(String n) { return expressions.containsKey(n); }
     public boolean hasGesture(String n) { return gestures.containsKey(n); }
 
-    private static boolean isSpecial(String k) {
-        return k.equals("eyeOpen") || k.equals("eyeShiftX") || k.equals("eyeShiftY") || k.equals("mouthBase");
-    }
-
-    private double eyeOpenTarget = 1.0, eyeOpenCur = 1.0, mouthBaseTarget = 0.0, mouthBaseCur = 0.0;
-    private double blinkT = -1, nextBlink = 2.5;     // 깜빡임: 감기 0.085s, 뜨기 0.17s
-
     public synchronized void setExpression(String name, double intensity) {
-        Map<String, Double> e = expressions.get(name);
+        Expr e = expressions.get(name);
         if (e == null) return;
-        for (String p : new ArrayList<>(exprTarget.keySet())) exprTarget.put(p, 0.0);
-        eyeOpenTarget = 1.0; mouthBaseTarget = 0.0;
-        exprTarget.put("eyeShiftX", 0.0); exprTarget.put("eyeShiftY", 0.0);
-        for (Map.Entry<String, Double> kv : e.entrySet()) {
-            String key = kv.getKey(); double v = kv.getValue();
-            if (key.equals("eyeOpen")) eyeOpenTarget = 1.0 + (v - 1.0) * intensity;     // 1.0 이 기본
-            else if (key.equals("mouthBase")) mouthBaseTarget = v * intensity;
-            else exprTarget.put(key, v * intensity);
-        }
+        java.util.Arrays.fill(exprTarget, 0.0);
+        eyeOpenTarget = 1.0 + (e.eyeOpen - 1.0) * intensity;
+        mouthBaseTarget = e.mouthBase * intensity;
+        shiftXTarget = e.shiftX * intensity; shiftYTarget = e.shiftY * intensity;
+        for (int i = 0; i < e.p.length; i++) exprTarget[e.p[i]] = e.v[i] * intensity;
     }
 
     public synchronized void playGesture(String name, double intensity) {
-        JSONObject d = gestures.get(name);
-        if (d == null) return;
-        Active a = new Active(); a.def = d; a.t = 0; a.inten = intensity;
-        active.add(a);
+        Gesture g = gestures.get(name);
+        if (g == null) return;
+        Active a = null;
+        if (activeN < active.length) { a = active[activeN]; if (a == null) a = active[activeN] = new Active(); activeN++; }
+        else a = active[active.length - 1];          // 가득 차면 마지막 칸을 새 제스처로 교체(오래된 것 하나 포기)
+        a.g = g; a.t = 0; a.inten = intensity;
     }
 
     public void setSpeaking(boolean s) { speaking = s; if (!s) mouth = 0f; }
     public void setMouth(float v) { mouth = Math.max(0f, Math.min(1f, v)); }
 
-    /** StreamParser 가 뽑은 동작을 실행. */
     public void run(StreamParser.Action a) {
         if (a.type.equals("expression")) setExpression(a.name, a.intensity);
         else if (a.type.equals("gesture")) playGesture(a.name, a.intensity);
     }
 
-    /** 제스처의 한 시점 값을 키프레임 사이 보간(부드러운 ease)으로 계산. */
-    static Map<String, Double> sample(JSONObject def, double t) throws JSONException {
-        JSONArray keys = def.getJSONArray("keys");
-        Map<String, Double> out = new HashMap<>();
-        // 모든 파라미터 이름 수집
-        java.util.Set<String> names = new java.util.HashSet<>();
-        for (int i = 0; i < keys.length(); i++) { JSONObject o = keys.getJSONArray(i).getJSONObject(1); for (Iterator<String> k = o.keys(); k.hasNext(); ) names.add(k.next()); }
-        for (String n : names) {
-            double prevT = 0, prevV = 0, nextT = def.getDouble("dur"), nextV = 0; boolean found = false;
-            for (int i = 0; i < keys.length(); i++) {
-                JSONArray kf = keys.getJSONArray(i); double kt = kf.getDouble(0); JSONObject o = kf.getJSONObject(1);
-                double v = o.has(n) ? o.getDouble(n) : 0.0;
+    /** 제스처의 한 시점 값을 키프레임 사이 보간(smoothstep)으로 계산해 sum 에 더한다. 객체 생성 없음. */
+    private void addGesture(Gesture g, double t, double scale) {
+        double[] times = g.times; int nk = times.length;
+        for (int q = 0; q < g.p.length; q++) {
+            double prevT = 0, prevV = 0, nextT = g.dur, nextV = 0; boolean found = false;
+            for (int i = 0; i < nk; i++) {
+                double kt = times[i], v = g.vals[i][q];
                 if (kt <= t) { prevT = kt; prevV = v; }
                 else { nextT = kt; nextV = v; found = true; break; }
             }
-            if (!found) { out.put(n, prevV); continue; }
-            double u = (nextT - prevT) <= 1e-9 ? 1 : (t - prevT) / (nextT - prevT);
-            double e = u * u * (3 - 2 * u);                      // smoothstep
-            out.put(n, prevV + (nextV - prevV) * e);
+            double val;
+            if (!found) val = prevV;
+            else { double u = (nextT - prevT) <= 1e-9 ? 1 : (t - prevT) / (nextT - prevT); double e = u * u * (3 - 2 * u); val = prevV + (nextV - prevV) * e; }
+            sum[g.p[q]] += val * scale;
         }
-        return out;
     }
 
-    /** 매 프레임 호출. dt = 초. */
+    /** 매 프레임 호출. dt = 초. 값을 계산해 배치로 한 번 전달한다. */
     public synchronized void tick(double dt) {
         clock += dt;
-        Map<String, Double> sum = new HashMap<>();
-        // 표정: 현재값이 목표값으로 부드럽게 수렴 (시정수 약 0.18초)
+        java.util.Arrays.fill(sum, 0.0);
         double k = 1 - Math.exp(-dt / 0.18);
-        for (Map.Entry<String, Double> kv : exprTarget.entrySet()) {
-            double cur = exprCur.containsKey(kv.getKey()) ? exprCur.get(kv.getKey()) : 0.0;
-            cur += (kv.getValue() - cur) * k;
-            exprCur.put(kv.getKey(), cur);
-            if (!isSpecial(kv.getKey())) sum.put(kv.getKey(), cur);
+        for (int i = 0; i < exprCur.length; i++) {
+            double t = exprTarget[i];
+            if (t == 0.0 && exprCur[i] == 0.0) continue;
+            exprCur[i] += (t - exprCur[i]) * k;
+            sum[i] += exprCur[i];
         }
         eyeOpenCur += (eyeOpenTarget - eyeOpenCur) * k;
         mouthBaseCur += (mouthBaseTarget - mouthBaseCur) * k;
-        // 시선: 표정이 정한 방향 + 가끔 살짝 이동
-        sum.merge("ParamEyeBallX", exprCur.getOrDefault("eyeShiftX", 0.0) + 0.12 * Math.sin(clock * 0.7), Double::sum);
-        sum.merge("ParamEyeBallY", exprCur.getOrDefault("eyeShiftY", 0.0) + 0.08 * Math.sin(clock * 0.5 + 1.3), Double::sum);
-        // 깜빡임
+        shiftXCur += (shiftXTarget - shiftXCur) * k; shiftYCur += (shiftYTarget - shiftYCur) * k;
+        sum[iEyeBallX] += shiftXCur + 0.12 * Math.sin(clock * 0.7);
+        sum[iEyeBallY] += shiftYCur + 0.08 * Math.sin(clock * 0.5 + 1.3);
         nextBlink -= dt;
         if (blinkT < 0 && nextBlink <= 0) { blinkT = 0; nextBlink = 2.2 + 3.0 * (0.5 + 0.5 * Math.sin(clock * 1.7 + 0.3)); }
         double blinkMul = 1.0;
@@ -147,26 +196,18 @@ public class Avatar {
             else blinkT = -1;
         }
         double eyeOpen = Math.max(0.0, Math.min(1.2, eyeOpenCur)) * blinkMul;
-        // 제스처
-        for (int i = active.size() - 1; i >= 0; i--) {
-            Active a = active.get(i); a.t += dt;
-            try {
-                if (a.t >= a.def.getDouble("dur")) { active.remove(i); continue; }
-                for (Map.Entry<String, Double> kv : sample(a.def, a.t).entrySet()) {
-                    if (!kv.getKey().startsWith("Param")) continue;       // blink 등은 파라미터가 아님
-                    sum.merge(kv.getKey(), kv.getValue() * a.inten / 0.6, Double::sum);
-                }
-            } catch (JSONException e) { active.remove(i); }
+        for (int i = activeN - 1; i >= 0; i--) {
+            Active a = active[i]; a.t += dt;
+            if (a.t >= a.g.dur) { Active tmp = active[i]; active[i] = active[activeN - 1]; active[activeN - 1] = tmp; activeN--; continue; }
+            addGesture(a.g, a.t, a.inten / 0.6);
         }
-        // 숨쉬기와 살짝 흔들림(가만히 있어도 살아 있는 느낌)
-        sum.merge("ParamBreath", 0.5 + 0.5 * Math.sin(clock * 1.9), Double::sum);
-        sum.merge("ParamAngleX", 2.2 * Math.sin(clock * 0.55), Double::sum);
-        sum.merge("ParamAngleZ", 1.4 * Math.sin(clock * 0.4 + 1.0), Double::sum);
-        sum.merge("ParamBodyAngleX", 1.2 * Math.sin(clock * 0.45 + 2.0), Double::sum);
-        for (Map.Entry<String, Double> kv : sum.entrySet()) sink.set(kv.getKey(), (float) (double) kv.getValue());
-        sink.set("ParamEyeLOpen", (float) eyeOpen);
-        sink.set("ParamEyeROpen", (float) eyeOpen);
-        // 입 모양: 말하는 동안은 립싱크, 아니면 표정의 기본 벌림(놀람 등)
-        sink.set("ParamMouthOpenY", speaking ? Math.max(mouth, (float) mouthBaseCur) : (float) mouthBaseCur);
+        sum[iBreath] += 0.5 + 0.5 * Math.sin(clock * 1.9);
+        sum[iAngleX] += 2.2 * Math.sin(clock * 0.55);
+        sum[iAngleZ] += 1.4 * Math.sin(clock * 0.4 + 1.0);
+        sum[iBodyX] += 1.2 * Math.sin(clock * 0.45 + 2.0);
+        sum[iEyeLOpen] = eyeOpen; sum[iEyeROpen] = eyeOpen;
+        sum[iMouthOpen] = speaking ? Math.max(mouth, (float) mouthBaseCur) : (float) mouthBaseCur;
+        for (int i = 0; i < sum.length; i++) outArr[i] = (float) sum[i];
+        batch.set(idArr, outArr, outArr.length);
     }
 }

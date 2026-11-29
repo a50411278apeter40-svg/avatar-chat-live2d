@@ -5,6 +5,9 @@
  * that can be found at https://www.live2d.com/eula/live2d-open-software-license-agreement_en.html.
  */
 
+#include <vector>
+#include <string>
+#include <algorithm>
 #include <jni.h>
 #include "JniBridgeC.hpp"
 #include "LAppMinimumDelegate.hpp"
@@ -183,6 +186,30 @@ extern "C"
         const char* c = env->GetStringUTFChars(id, nullptr);
         mgr->GetModel()->SetOverride(c, value);
         env->ReleaseStringUTFChars(id, c);
+    }
+
+    // 한 프레임의 파라미터 전체를 한 번에 받는다(JNI 호출 1회, 문자열 변환은 이름 캐시로 최소화).
+    JNIEXPORT void JNICALL
+    Java_com_live2d_demo_JniBridgeJava_nativeSetParams(JNIEnv *env, jclass type, jobjectArray ids, jfloatArray vals, jint n)
+    {
+        LAppMinimumLive2DManager* mgr = LAppMinimumLive2DManager::PeekInstance();
+        if (!mgr || !mgr->GetModel() || n <= 0) return;
+        const int len = std::min<int>(n, env->GetArrayLength(ids));
+        if (len <= 0) return;
+        std::vector<std::string> keep(len);
+        std::vector<const char*> names(len);
+        for (int i = 0; i < len; i++)
+        {
+            jstring s = (jstring) env->GetObjectArrayElement(ids, i);
+            const char* c = env->GetStringUTFChars(s, nullptr);
+            keep[i] = c;
+            env->ReleaseStringUTFChars(s, c);
+            env->DeleteLocalRef(s);
+            names[i] = keep[i].c_str();
+        }
+        jfloat* v = env->GetFloatArrayElements(vals, nullptr);
+        mgr->GetModel()->SetOverrides(names.data(), v, len);
+        env->ReleaseFloatArrayElements(vals, v, JNI_ABORT);
     }
 
     JNIEXPORT void JNICALL

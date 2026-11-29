@@ -492,7 +492,32 @@ Csm::Rendering::CubismRenderTarget_OpenGLES2 &LAppMinimumModel::GetRenderBuffer(
 void LAppMinimumModel::SetOverride(const char* paramId, float value)
 {
     std::lock_guard<std::mutex> lk(_overrideMutex);
-    _overrides[std::string(paramId)] = value;
+    auto it = _overrides.find(paramId);
+    if (it == _overrides.end())
+    {
+        OverrideEntry e;
+        e.id = CubismFramework::GetIdManager()->GetId(paramId);     // 이름은 처음 한 번만 해시 조회
+        e.value = value;
+        _overrides.emplace(std::string(paramId), e);
+    }
+    else it->second.value = value;
+}
+
+void LAppMinimumModel::SetOverrides(const char* const* names, const float* values, int n)
+{
+    std::lock_guard<std::mutex> lk(_overrideMutex);     // 락은 프레임당 한 번
+    for (int i = 0; i < n; i++)
+    {
+        auto it = _overrides.find(names[i]);
+        if (it == _overrides.end())
+        {
+            OverrideEntry e;
+            e.id = CubismFramework::GetIdManager()->GetId(names[i]);
+            e.value = values[i];
+            _overrides.emplace(std::string(names[i]), e);
+        }
+        else it->second.value = values[i];
+    }
 }
 
 void LAppMinimumModel::ClearOverride(const char* paramId)
@@ -505,20 +530,16 @@ void LAppMinimumModel::ApplyOverrides()
 {
     if (_model == nullptr) return;   // 모델이 아직 만들어지지 않았으면 건너뜀
 
-    // 모델에 포함된 광고/QR 배너 파츠(Part31 = "广告.png")를 항상 투명하게 한다
+    // 모델에 포함된 광고/QR 배너 파츠(Part31 = "广告.png")를 항상 투명하게 한다. 인덱스는 한 번만 찾는다.
+    if (_adPartIndex == -2)
     {
-        static const char* kHiddenParts[] = { "Part31" };
-        for (const char* pid : kHiddenParts)
-        {
-            const CubismIdHandle id = CubismFramework::GetIdManager()->GetId(pid);
-            const csmInt32 idx = _model->GetPartIndex(id);
-            if (idx >= 0) _model->SetPartOpacity(idx, 0.0f);
-        }
+        _adPartIndex = _model->GetPartIndex(CubismFramework::GetIdManager()->GetId("Part31"));
     }
+    if (_adPartIndex >= 0) _model->SetPartOpacity(_adPartIndex, 0.0f);
+
     std::lock_guard<std::mutex> lk(_overrideMutex);
     for (auto& kv : _overrides)
     {
-        const CubismIdHandle id = CubismFramework::GetIdManager()->GetId(kv.first.c_str());
-        _model->SetParameterValue(id, kv.second);
+        _model->SetParameterValue(kv.second.id, kv.second.value);
     }
 }

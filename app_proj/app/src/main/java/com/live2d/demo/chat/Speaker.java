@@ -140,9 +140,9 @@ public class Speaker {
         });
         l.onSpeakStart(text, true);
         mp.start();
-        // 재생 위치를 16ms 마다 읽어 입 모양을 만든다
-        main.post(new Runnable() {
-            @Override public void run() {
+        // 재생 위치를 화면 주사율마다 읽어 입 모양을 만든다(아바타 틱과 같은 프레임 박자)
+        android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+            @Override public void doFrame(long frameTimeNanos) {
                 if (gen != generation || player != mp) return;
                 try {
                     if (mp.isPlaying()) {
@@ -150,7 +150,7 @@ public class Speaker {
                         l.onMouth(haveWords ? lip.at(t) : (float) (0.25 + 0.3 * Math.abs(Math.sin(t * 9))));
                     }
                 } catch (IllegalStateException ignore) { return; }
-                main.postDelayed(this, 16);
+                android.view.Choreographer.getInstance().postFrameCallback(this);
             }
         });
     }

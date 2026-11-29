@@ -198,7 +198,7 @@ public class MainActivity extends Activity {
 
         // 아바타 + 컨트롤러
         try {
-            avatar = new Avatar(readAsset("motion_data.json"), null);
+            avatar = Avatar.forDevice(readAsset("motion_data.json"));
             chat = new ChatController(this, new ChatController.Ui() {
                 public void showBubble(String t, boolean user) { showBubbleText(t, user); }
                 public void hideBubble(long ms) { scheduleHideBubble(ms); }
@@ -386,13 +386,17 @@ public class MainActivity extends Activity {
     private void startAvatarLoop() {
         if (avatar == null || avatarLoopOn) return;
         avatarLoopOn = true;
-        final long[] last = { System.nanoTime() };
-        uiHandler.post(new Runnable() {
-            @Override public void run() {
-                long now = System.nanoTime();
-                final double dt = Math.min(0.05, (now - last[0]) / 1e9); last[0] = now;
-                avatar.tick(dt);                                    // 값 계산은 UI 스레드, 전송은 sink 가 처리
-                uiHandler.postDelayed(this, 16);
+        // 화면 주사율에 맞춰 호출되는 Choreographer 로 구동한다. postDelayed(16) 은 주기가 '16ms + 작업시간 + 지연'으로 밀려
+        // 화면 갱신과 어긋나고 프레임이 건너뛰는 것처럼 보인다.
+        final long[] last = { 0 };
+        android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+            @Override public void doFrame(long frameTimeNanos) {
+                if (last[0] != 0) {
+                    double dt = Math.min(0.05, (frameTimeNanos - last[0]) / 1e9);
+                    avatar.tick(dt);
+                }
+                last[0] = frameTimeNanos;
+                android.view.Choreographer.getInstance().postFrameCallback(this);
             }
         });
     }

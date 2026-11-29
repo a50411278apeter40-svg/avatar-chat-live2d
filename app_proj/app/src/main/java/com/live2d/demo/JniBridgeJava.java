@@ -41,6 +41,9 @@ public class JniBridgeJava {
 
     public static native void nativeClearParam(String id);
 
+    /** 한 프레임의 파라미터 전체를 한 번에 보낸다(JNI 호출·문자열 변환 횟수를 줄여 프레임 끊김 방지). ids[0..n) 의 값이 vals[0..n). */
+    public static native void nativeSetParams(String[] ids, float[] vals, int n);
+
     public static native void nativeSetTracePath(String path);
 
     // Java -----------------------------------------------------------------

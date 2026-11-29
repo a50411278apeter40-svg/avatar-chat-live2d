@@ -107,11 +107,17 @@ public:
     Csm::Rendering::CubismRenderTarget_OpenGLES2& GetRenderBuffer();
 
 public:
+    /** 한 프레임 분량을 한 번에 설정(락 1회). names/values 는 n 개. */
+    void SetOverrides(const char* const* names, const float* values, int n);
     void SetOverride(const char* paramId, float value);   ///< 파라미터를 지정값으로 고정(매 프레임 마지막에 적용)
     void ClearOverride(const char* paramId);
 private:
     void ApplyOverrides();
-    std::map<std::string, float> _overrides;
+    // 파라미터 오버라이드. 이름 문자열을 매 프레임 해시로 다시 찾지 않도록 핸들을 처음 한 번만 얻어 캐시한다.
+    struct OverrideEntry { Csm::CubismIdHandle id; float value; };
+    std::map<std::string, OverrideEntry> _overrides;
+    // 광고(배너) 파츠 인덱스 캐시(-2: 아직 안 찾음, -1: 없음)
+    int _adPartIndex = -2;
     std::mutex _overrideMutex;
 private:
     /**
