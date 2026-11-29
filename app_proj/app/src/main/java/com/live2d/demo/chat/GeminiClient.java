@@ -99,7 +99,9 @@ public class GeminiClient {
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             c.setRequestProperty("x-goog-api-key", apiKey);          // 키는 URL 이 아니라 헤더로 보낸다(로그 유출 방지)
-            byte[] bytes = buildBody(systemPrompt, history, 0.9).getBytes(StandardCharsets.UTF_8);
+            byte[] bytes;
+            try { bytes = buildBody(systemPrompt, history, 0.9).getBytes(StandardCharsets.UTF_8); }
+            catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
             try (OutputStream os = c.getOutputStream()) { os.write(bytes); }
 
             int code = c.getResponseCode();
