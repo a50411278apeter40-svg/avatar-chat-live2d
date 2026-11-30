@@ -128,7 +128,12 @@ static CGFloat _kbInset = 0;
 - (void)hideBubbleAfter:(NSTimeInterval)sec {
     if (_hideBlock) dispatch_block_cancel(_hideBlock);
     __weak ChatOverlay *w = self;
-    _hideBlock = dispatch_block_create(0, ^{ [UIView animateWithDuration:0.3 animations:^{ w->_bubble.alpha = 0; }]; });
+    _hideBlock = dispatch_block_create((dispatch_block_flags_t)0, ^{
+        ChatOverlay *s = w;            // 약한 참조는 강한 참조로 한 번 받은 뒤에 쓴다
+        if (!s) return;
+        UILabel *b = s->_bubble;
+        [UIView animateWithDuration:0.3 animations:^{ b.alpha = 0; }];
+    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)), dispatch_get_main_queue(), _hideBlock);
 }
 - (void)setBusy:(BOOL)busy { _send.enabled = !busy; _send.alpha = busy ? 0.4 : 1.0; }
