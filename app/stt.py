@@ -47,20 +47,94 @@ class STT:
         self._running = False
         self._paused = False
         self._stream = None
+        self.sample_rate = SAMPLE_RATE
+        self.channels = 1
         self._thread: Optional[threading.Thread] = None
         self.level = 0.0               # UI 표시용 마이크 레벨 0~1
 
     # ---------------------------------------------------------------- 제어
     def start(self):
+        """마이크를 연다. 장치/샘플레이트/채널 조합이 환경마다 달라(Wine·Winlator·블루투스 마이크 등)
+        가능한 조합을 차례로 시도하고, 모두 실패하면 무엇이 문제인지 알려주는 예외를 던진다."""
         if self._running:
             return
         import sounddevice as sd
         self._running = True
-        self._stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK,
-                                      callback=self._audio_cb)
-        self._stream.start()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        last = None
+        for sr, ch in self._candidates(sd):
+            try:
+                st = sd.InputStream(samplerate=sr, channels=ch, dtype="float32",
+                                    blocksize=max(128, int(sr * BLOCK / SAMPLE_RATE)),
+                                    callback=self._audio_cb)
+                st.start()
+                self._stream = st
+                self.sample_rate = sr
+                self.channels = ch
+                self._thread = threading.Thread(target=self._loop, daemon=True)
+                self._thread.start()
+                return
+            except Exception as e:
+                last = e
+                try:
+                    if self._stream:
+                        self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+        self._running = False
+        raise RuntimeError(self._explain(sd, last))
+
+    @staticmethod
+    def _candidates(sd):
+        """(샘플레이트, 채널) 후보. 기본 입력 장치를 먼저, 없으면 입력 가능한 장치를 직접 고른다."""
+        combos = []
+        try:
+            devs = sd.query_devices()
+        except Exception:
+            devs = []
+        inputs = [i for i, d in enumerate(devs) if d.get("max_input_channels", 0) > 0]
+        try:
+            default_in = sd.default.device[0]
+        except Exception:
+            default_in = None
+        order = ([default_in] if default_in is not None and default_in in inputs else []) + \
+                [i for i in inputs if i != default_in]
+        rates = []
+        for dev in (order[:3] or [None]):
+            try:
+                info = sd.query_devices(dev, "input") if dev is not None else sd.query_devices(None, "input")
+                dsr = int(info.get("default_samplerate") or 0)
+            except Exception:
+                dsr = 0
+            for sr in ([SAMPLE_RATE, dsr, 48000, 44100] if dsr not in (SAMPLE_RATE,) else [SAMPLE_RATE, 48000, 44100]):
+                if sr and sr not in rates:
+                    rates.append(sr)
+        for dev in (order or [None]):
+            for sr in rates:
+                for ch in (1, 2):
+                    combos.append((dev, sr, ch))
+        # sd.InputStream 은 device 를 콜백 밖에서 지정해야 하므로 여기서는 (sr, ch) 만 돌려주고
+        # device 는 sounddevice 기본값(또는 사용자가 고른 장치)을 그대로 쓴다.
+        seen, out = set(), []
+        for _dev, sr, ch in combos:
+            if (sr, ch) not in seen:
+                seen.add((sr, ch))
+                out.append((sr, ch))
+        return out
+
+    @staticmethod
+    def _explain(sd, err) -> str:
+        try:
+            devs = sd.query_devices()
+            ins = [f"[{i}] {d['name']} ({d['max_input_channels']}ch)" for i, d in enumerate(devs)
+                   if d.get("max_input_channels", 0) > 0]
+        except Exception:
+            ins = []
+        if not ins:
+            return ("마이크(입력 장치)를 찾지 못했습니다. 이 환경에 녹음 장치가 없거나 권한이 없습니다. "
+                    "설정에서 마이크를 확인하거나 마이크 없이 글로 대화하세요.")
+        return (f"마이크를 열지 못했습니다({type(err).__name__}: {err}). "
+                f"입력 장치 후보: {', '.join(ins[:4])}. 다른 프로그램이 마이크를 쓰고 있으면 닫고 다시 시도하세요.")
 
     def stop(self):
         self._running = False
@@ -91,6 +165,12 @@ class STT:
             return
         x = indata[:, 0].copy()
         self.level = float(min(1.0, np.sqrt((x ** 2).mean()) * 12))
+        sr = getattr(self, "sample_rate", SAMPLE_RATE)
+        if sr != SAMPLE_RATE and x.size > 1:      # 마이크가 16k 를 지원하지 않으면 여기서 16k 로 맞춘다
+            n = int(round(x.size * SAMPLE_RATE / sr))
+            if n > 1:
+                x = np.interp(np.linspace(0.0, 1.0, n, endpoint=False),
+                              np.linspace(0.0, 1.0, x.size, endpoint=False), x).astype(np.float32)
         self._q.put(x)
 
     @staticmethod

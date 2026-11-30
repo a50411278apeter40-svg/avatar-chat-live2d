@@ -384,7 +384,9 @@ class App:
             elif self.stt:
                 self.stt.stop()
         except Exception as e:
-            self.heard.config(text=f"마이크 오류: {type(e).__name__}")
+            # 원인을 사용자가 읽을 수 있게 그대로 보여 준다(장치 없음/사용 중/권한 등)
+            self.heard.config(text=str(e)[:160])
+            log(f"마이크 열기 실패: {type(e).__name__}: {e}")
             return
         self.mic_on = on
         self.mic_btn.config(bg="#ff5d6c" if on else "#2b3042")
