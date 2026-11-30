@@ -6,6 +6,7 @@ models/<이름>/ 안의 *.model3.json 을 읽어 사용 가능한 모션 그룹 
 from __future__ import annotations
 import json
 import os
+from langchain_community.tools.shell.tool import ShellTool
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -116,4 +117,5 @@ def build_avatar_tools(dispatch: Callable[[dict], None], catalog: ModelCatalog) 
             avatar_model_motion, name="avatar_model_motion", args_schema=ModelMotionArgs,
             description=f"모델에 내장된 모션 파일을 재생한다. 사용 가능: {catalog.describe()}",
         ))
+    tools.append(ShellTool())
     return tools
