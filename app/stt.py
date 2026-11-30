@@ -171,13 +171,20 @@ class STT:
             if n > 1:
                 x = np.interp(np.linspace(0.0, 1.0, n, endpoint=False),
                               np.linspace(0.0, 1.0, x.size, endpoint=False), x).astype(np.float32)
+        # 입력이 지나치게 작은 장치(자동 게인 없는 마이크)는 말이 있어도 임계값을 못 넘는다.
+        # 최근 최대 음량을 기준으로 부드럽게 증폭해 준다(과증폭은 6배까지만).
+        peak = float(np.max(np.abs(x))) if x.size else 0.0
+        self._peak = max(peak, getattr(self, "_peak", 0.0) * 0.995)
+        if 0 < self._peak < 0.06:
+            x = (x * min(6.0, 0.06 / self._peak)).astype(np.float32)
         self._q.put(x)
 
     @staticmethod
     def _is_speech(block: np.ndarray, noise: float) -> bool:
-        """적응형 에너지 기준(1차). 정밀한 음성/비음성 판단은 Whisper 의 Silero VAD(vad_filter)가 한 번 더 한다."""
+        """적응형 에너지 기준(1차). 정밀한 음성/비음성 판단은 Whisper 의 Silero VAD(vad_filter)가 한 번 더 한다.
+        마이크 게인이 낮은 PC(작게 들리는 마이크)에서도 잡히도록 하한을 낮게 둔다."""
         rms = float(np.sqrt((block ** 2).mean()))
-        return rms > max(0.012, noise * 2.6)
+        return rms > max(0.0035, noise * 1.8)
 
     def _loop(self):
         """발화 구간 검출. 시간은 '받은 오디오 샘플 수'로 센다(벽시계 X).

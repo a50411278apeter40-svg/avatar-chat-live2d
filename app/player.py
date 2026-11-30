@@ -31,23 +31,37 @@ class Player:
         self.latency_s = latency_ms / 1000.0
         self.device: Optional[miniaudio.PlaybackDevice] = None
         self.available = False
+        self.last_error: Optional[str] = None
         self._open(latency_ms)
 
     def _open(self, latency_ms: int):
-        try:
-            self.device = miniaudio.PlaybackDevice(
-                output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1,
-                sample_rate=SAMPLE_RATE, buffersize_msec=latency_ms)
-            gen = self._generator()
-            next(gen)
-            self.device.start(gen)
-            self.available = True
-        except Exception:
-            # 오디오 장치가 없는 환경(서버/일부 Winlator 설정)에서는 소리 없이 '시간 기반'으로 진행
-            self.available = False
-            self.device = None
-            self._sim_thread = threading.Thread(target=self._simulate, daemon=True)
-            self._sim_thread.start()
+        """출력 장치를 연다. Windows 실제 PC 에서는 60ms 버퍼가 거부되는 장치가 있어
+        버퍼를 키우며 몇 번 더 시도한다(실패하면 소리 없이 시간 기반으로만 진행)."""
+        self.last_error = None
+        for buf in (latency_ms, max(latency_ms, 150), max(latency_ms, 300), max(latency_ms, 500)):
+            try:
+                self.device = miniaudio.PlaybackDevice(
+                    output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1,
+                    sample_rate=SAMPLE_RATE, buffersize_msec=int(buf))
+                gen = self._generator()
+                next(gen)
+                self.device.start(gen)
+                self.available = True
+                self.latency_s = buf / 1000.0
+                return
+            except Exception as e:
+                self.last_error = f"{type(e).__name__}: {e}"
+                try:
+                    if self.device is not None:
+                        self.device.close()
+                except Exception:
+                    pass
+                self.device = None
+        # 오디오 장치가 없는 환경(서버 등)에서는 소리 없이 '시간 기반'으로 진행
+        self.available = False
+        self.device = None
+        self._sim_thread = threading.Thread(target=self._simulate, daemon=True)
+        self._sim_thread.start()
 
     # ---- 오디오 콜백 (장치 스레드)
     def _generator(self):
