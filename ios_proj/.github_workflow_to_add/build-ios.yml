@@ -37,25 +37,28 @@ jobs:
           # 공식 Metal iOS 샘플 소스를 SDK 안의 같은 위치에 덮어쓴다(우리 수정본 적용)
           rm -rf sdk/Samples/Metal/Demo/proj.ios.cmake
           cp -R ios_proj/proj.ios.cmake sdk/Samples/Metal/Demo/proj.ios.cmake
-          # 샘플 모델을 모두 지우고 우리 모델만 넣는다(앱은 Res/Resources 아래 *.model3.json 폴더를 자동 탐색)
-          rm -rf sdk/Samples/Resources/*
+          # 샘플 '모델 폴더'만 지우고 우리 모델을 넣는다. 루트의 공통 이미지(배경·기어·종료 png)는 앱이 읽으므로 남긴다.
+          find sdk/Samples/Resources -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
           cp -R model_assets/Mahiro sdk/Samples/Resources/Mahiro
+          ls sdk/Samples/Resources
           ls sdk/Samples/Resources/Mahiro | head
 
       - name: Xcode 프로젝트 생성 (CMake)
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
+          # SDK zip 에는 ios-cmake 툴체인이 빠져 있어(서브모듈) 공식 스크립트로 받는다. set_xcode_property 는 이 툴체인이 정의한다.
+          sh sdk/Samples/Metal/thirdParty/scripts/setup_ios_cmake
+          test -f sdk/Samples/Metal/thirdParty/ios-cmake/ios.toolchain.cmake
           cd sdk/Samples/Metal/Demo/proj.ios.cmake
-          mkdir -p build/proj_xcode && cd build/proj_xcode
-          cmake ../.. -G Xcode \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DPLATFORM=OS64 \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+          cmake -S . -B build/proj_xcode_iphoneos \
+            -D CMAKE_TOOLCHAIN_FILE="$PWD/../../thirdParty/ios-cmake/ios.toolchain.cmake" \
+            -D PLATFORM=OS64 \
+            -D CSM_MAC_CATALYST=OFF \
+            -G Xcode
 
       - name: 빌드 (서명 없이)
         run: |
-          cd sdk/Samples/Metal/Demo/proj.ios.cmake/build/proj_xcode
+          cd sdk/Samples/Metal/Demo/proj.ios.cmake/build/proj_xcode_iphoneos
           xcodebuild -project Demo.xcodeproj -scheme Demo -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
