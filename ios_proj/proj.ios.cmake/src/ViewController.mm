@@ -133,7 +133,9 @@ using namespace LAppDefine;
     [self initializeScreen];
 
     // AI 챗봇 UI(말풍선·입력창·설정)를 Metal 화면 위에 얹는다
-    self.chat = [[[ChatOverlay alloc] initWithHostView:self.view] autorelease];
+    self.chat = [[[ChatOverlay alloc] initWithHostView:self.view paramSink:^(const char *const *names, const float *values, int n) {
+        [[LAppLive2DManager getInstance] setAvatarParams:names values:values count:n];
+    }] autorelease];
     self.lastTick = CACurrentMediaTime();
 }
 

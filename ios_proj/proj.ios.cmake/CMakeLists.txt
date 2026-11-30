@@ -100,12 +100,38 @@ find_library(METAL_LIBRARY Metal)
 find_library(QUARTZCORE_LIBRARY QuartzCore)
 find_library(UIKIT_LIBRARY UIKit)
 
+
+# ---------------------------------------------------------------------------
+# AI 챗봇 계층(Gemini 스트리밍·도구·아바타 동작·채팅 UI)은 ARC 로 작성했다.
+# 샘플 앱 타깃은 ARC 가 꺼져 있으므로(아래 CLANG_ENABLE_OBJC_ARC NO) 별도 정적 라이브러리로 분리해 타깃 단위로 ARC 를 켠다.
+# ---------------------------------------------------------------------------
+add_library(ChatKit STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/StreamParser.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/Avatar.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/Tool.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/GeminiClient.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/Tools.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ChatStore.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ChatController.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ChatOverlay.mm
+)
+target_include_directories(ChatKit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat)
+# 챗봇 계층은 Live2D/Cubism 헤더를 전혀 쓰지 않는다(모델 연결은 앱이 넘겨 주는 블록으로만 한다). Foundation/UIKit 만 필요하다.
+set_target_properties(ChatKit PROPERTIES
+  XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC YES
+  XCODE_ATTRIBUTE_CLANG_ENABLE_MODULES YES
+)
+set_target_properties(ChatKit PROPERTIES
+  XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET}
+)
+
 # Make executable app.
 add_executable(${APP_NAME})
 # Add source files.
 add_subdirectory(src)
 # Link libraries to app.
 target_link_libraries(${APP_NAME}
+  ChatKit
   Framework
   ${COREGRAPHICS_LIBRARY}
   ${FOUNDATION_LIBRARY}
@@ -114,8 +140,11 @@ target_link_libraries(${APP_NAME}
   ${QUARTZCORE_LIBRARY}
   ${UIKIT_LIBRARY}
 )
+target_link_libraries(ChatKit PUBLIC ${FOUNDATION_LIBRARY} ${UIKIT_LIBRARY} ${QUARTZCORE_LIBRARY})
 # Specify include directories.
 target_include_directories(${APP_NAME} PRIVATE ${STB_PATH})
+# 정적 라이브러리의 Objective-C 클래스/카테고리를 링크 시 버리지 않도록 한다.
+target_link_options(${APP_NAME} PRIVATE -ObjC)
 
 # Copy resource directory to build directory.
 # NOTE: In iOS, "Resources" is a reserved word of Xcode.

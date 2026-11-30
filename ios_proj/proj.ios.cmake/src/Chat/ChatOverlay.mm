@@ -1,6 +1,5 @@
 #import "ChatOverlay.h"
 #import "Avatar.h"
-#import "LAppLive2DManager.h"
 
 static NSString *const kKeyDefaults = @"gemini_api_key";
 static NSString *const kModel = @"gemma-4-26b-a4b-it";
@@ -20,16 +19,14 @@ static NSString *const kModel = @"gemma-4-26b-a4b-it";
     dispatch_block_t _hideBlock;
 }
 
-- (instancetype)initWithHostView:(UIView *)host {
+- (instancetype)initWithHostView:(UIView *)host paramSink:(AvatarSink)sink {
     if ((self = [super init])) {
         _host = host;
         // 아바타 동작 엔진: 계산한 값을 현재 모델로 보낸다
         NSString *mp = [NSBundle.mainBundle pathForResource:@"motion_data" ofType:@"json"];
         NSData *md = mp ? [NSData dataWithContentsOfFile:mp] : nil;
         if (md) {
-            _avatar = [[Avatar alloc] initWithMotionData:md sink:^(const char *const *names, const float *values, int n) {
-                [[LAppLive2DManager getInstance] setAvatarParams:names values:values count:n];
-            }];
+            _avatar = [[Avatar alloc] initWithMotionData:md sink:sink];
             NSString *key = [NSUserDefaults.standardUserDefaults stringForKey:kKeyDefaults] ?: @"";
             _ctl = [[ChatController alloc] initWithUi:self avatar:_avatar apiKey:key model:kModel];
         }
