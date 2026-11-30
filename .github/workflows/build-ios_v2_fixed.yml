@@ -1,0 +1,85 @@
+# 이 파일을 GitHub 웹에서 .github/workflows/build-ios.yml 로 추가하세요.
+# (연결된 토큰에 workflow 권한이 없어 자동으로 올릴 수 없습니다.)
+name: Build iOS IPA (unsigned)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # 사용자가 구글 드라이브에 올린 Cubism SDK for Native 5-r.5 zip (안드로이드 빌드와 같은 파일)
+  SDK_FILE_ID: 1R1up5pQrbcy3ji9SCbIhkFW5TREpz-Sd
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cubism SDK 내려받기
+        run: |
+          python3 -m pip install -q gdown --break-system-packages || python3 -m pip install -q gdown
+          python3 -m gdown "https://drive.google.com/uc?id=$SDK_FILE_ID" -O sdk.zip
+          python3 - <<'PY'
+          import zipfile, os, shutil
+          zipfile.ZipFile("sdk.zip").extractall("sdk_tmp")
+          root = [d for d in os.listdir("sdk_tmp") if d.startswith("CubismSdkForNative")][0]
+          shutil.move(os.path.join("sdk_tmp", root), "sdk")
+          assert os.path.exists("sdk/Core/lib/ios/Release-iphoneos/libLive2DCubismCore.a")
+          print("SDK OK")
+          PY
+
+      - name: 샘플 소스와 모델 배치
+        run: |
+          # 공식 Metal iOS 샘플 소스를 SDK 안의 같은 위치에 덮어쓴다(우리 수정본 적용)
+          rm -rf sdk/Samples/Metal/Demo/proj.ios.cmake
+          cp -R ios_proj/proj.ios.cmake sdk/Samples/Metal/Demo/proj.ios.cmake
+          # 샘플 '모델 폴더'만 지우고 우리 모델을 넣는다. 루트의 공통 이미지(배경·기어·종료 png)는 앱이 읽으므로 남긴다.
+          find sdk/Samples/Resources -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+          cp -R model_assets/Mahiro sdk/Samples/Resources/Mahiro
+          ls sdk/Samples/Resources
+          ls sdk/Samples/Resources/Mahiro | head
+
+      - name: Xcode 프로젝트 생성 (CMake)
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          # SDK zip 에는 ios-cmake 툴체인이 빠져 있어(서브모듈) 공식 스크립트로 받는다. set_xcode_property 는 이 툴체인이 정의한다.
+          sh sdk/Samples/Metal/thirdParty/scripts/setup_ios_cmake
+          test -f sdk/Samples/Metal/thirdParty/ios-cmake/ios.toolchain.cmake
+          cd sdk/Samples/Metal/Demo/proj.ios.cmake
+          cmake -S . -B build/proj_xcode_iphoneos \
+            -D CMAKE_TOOLCHAIN_FILE="$PWD/../../thirdParty/ios-cmake/ios.toolchain.cmake" \
+            -D PLATFORM=OS64 \
+            -D CSM_MAC_CATALYST=OFF \
+            -G Xcode
+
+      - name: 빌드 (서명 없이)
+        run: |
+          cd sdk/Samples/Metal/Demo/proj.ios.cmake/build/proj_xcode_iphoneos
+          xcodebuild -project Demo.xcodeproj -scheme Demo -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" ONLY_ACTIVE_ARCH=NO build 2>&1 | tail -60
+
+      - name: IPA 만들기 (서명 안 됨)
+        run: |
+          APP=$(find sdk/Samples/Metal/Demo/proj.ios.cmake/build -name "Demo.app" -path "*Release-iphoneos*" | head -1)
+          echo "APP=$APP"; test -d "$APP"
+          mkdir -p Payload && cp -R "$APP" Payload/Avatar.app
+          zip -qry Avatar-unsigned.ipa Payload
+          ls -l Avatar-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Avatar-ios-ipa
+          path: Avatar-unsigned.ipa
+
+      - name: Release 게시
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ios-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" Avatar-unsigned.ipa --title "Avatar iOS (unsigned) $TAG"
