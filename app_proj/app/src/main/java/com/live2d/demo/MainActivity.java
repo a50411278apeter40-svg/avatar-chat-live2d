@@ -204,7 +204,7 @@ public class MainActivity extends Activity {
                 public void hideBubble(long ms) { scheduleHideBubble(ms); }
                 public void setBusy(boolean b) { sendBtn.setEnabled(!b); sendBtn.setText(b ? "…" : "보내기"); }
                 public void notice(String m) { Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show(); }
-            }, avatar, prefs.getString("api_key", ""), "gemma-4-31b-it", browserHost(), systemInfo());
+            }, avatar, prefs.getString("api_key", ""), "gemma-4-26b-a4b-it", browserHost(), systemInfo());
         } catch (Throwable e) {
             Toast.makeText(this, "채팅을 시작하지 못했어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
             JniBridgeJava.DIAG.add("채팅 초기화 실패: " + e);

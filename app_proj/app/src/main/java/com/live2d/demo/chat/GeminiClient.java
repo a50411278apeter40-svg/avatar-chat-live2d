@@ -72,7 +72,9 @@ public class GeminiClient {
             contents.put(new JSONObject().put("role", m.role).put("parts", parts));
         }
         body.put("contents", contents);
-        body.put("generationConfig", new JSONObject().put("temperature", temperature));
+        // 대화용 아바타라 깊은 추론이 필요 없다. Gemma 4/Gemini 의 '생각' 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
+        body.put("generationConfig", new JSONObject().put("temperature", temperature)
+                .put("thinkingConfig", new JSONObject().put("thinkingLevel", "minimal")));
         if (tools != null && !tools.isEmpty()) {
             JSONArray decls = new JSONArray();
             for (Tool t : tools) {

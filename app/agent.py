@@ -1,6 +1,6 @@
 """LangChain + Gemini 3.5 스트리밍 에이전트.
 
-- ChatGoogleGenerativeAI(model='gemma-4-31b-it') + bind_tools(아바타 도구)
+- ChatGoogleGenerativeAI(model='gemma-4-26b-a4b-it') + bind_tools(아바타 도구)
 - 토큰을 받는 즉시 StreamParser 로 넘겨 '문장 + 동작'을 콜백으로 내보낸다.
 - 도구 호출이 나오면 실행하고 결과를 모델에 돌려준 뒤 이어서 스트리밍한다(최대 N회).
 """
@@ -19,7 +19,7 @@ from extra_tools import build_extra_tools, SCREEN, work_dir
 from prompts import build_system_prompt
 from stream_parser import Segment, StreamParser
 
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemma-4-31b-it")
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemma-4-26b-a4b-it")
 MAX_TOOL_ROUNDS = 12   # 화면 조작/브라우저는 여러 단계가 필요하다
 
 
@@ -52,13 +52,14 @@ class AvatarAgent:
         extra, self.extra_errors = build_extra_tools()
         self._tools = avatar_tools + extra
         self._tool_map = {t.name: t for t in self._tools}
+        # 대화용 아바타라 깊은 추론이 필요 없다. '생각' 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
         llm = ChatGoogleGenerativeAI(
             model=model, google_api_key=api_key, temperature=temperature,
-            max_retries=2, streaming=True,
+            max_retries=2, streaming=True, thinking_level="minimal",
         )
         self.llm = llm.bind_tools(self._tools)
         # 요약 전용 모델(도구 없음, 낮은 온도)
-        self._sum_llm = ChatGoogleGenerativeAI(model=model, google_api_key=api_key, temperature=0.2, max_retries=2)
+        self._sum_llm = ChatGoogleGenerativeAI(model=model, google_api_key=api_key, temperature=0.2, max_retries=2, thinking_level="minimal")
         self.system = SystemMessage(content=build_system_prompt(catalog.name, catalog.describe()))
         self.screen = SCREEN
 
