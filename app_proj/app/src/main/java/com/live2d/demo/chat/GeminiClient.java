@@ -165,6 +165,23 @@ public class GeminiClient {
      * 함수 호출이 있으면 turn.calls 가 비어 있지 않다.
      */
     public Turn streamTurn(String systemPrompt, List<Message> history, List<Tool> tools, Listener l) throws IOException {
+        IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return streamTurnOnce(systemPrompt, history, tools, l);
+            } catch (IOException e) {
+                last = e;
+                String m = String.valueOf(e.getMessage());
+                boolean transientServer = m.contains("Gemini 서버에 문제가 있어요(HTTP 500")
+                        || m.contains("HTTP 502") || m.contains("HTTP 503") || m.contains("HTTP 504");
+                if (!transientServer || cancelled || attempt == 2) throw e;
+                try { Thread.sleep(1500L * (attempt + 1)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw e; }
+            }
+        }
+        throw last;
+    }
+
+    private Turn streamTurnOnce(String systemPrompt, List<Message> history, List<Tool> tools, Listener l) throws IOException {
         cancelled = false;
         HttpURLConnection c = null;
         try {
@@ -316,7 +333,9 @@ public class GeminiClient {
             case 401: case 403: return "API 키가 거부됐어요. 키가 맞는지, 사용 설정이 되어 있는지 확인해 주세요.";
             case 404: return "모델을 찾을 수 없어요. 모델 이름을 확인해 주세요: " + shorten(msg);
             case 429: return "요청이 너무 많거나 무료 한도를 넘었어요. 잠시 뒤에 다시 해 보세요.";
-            default:  return code >= 500 ? "Gemini 서버에 문제가 있어요. 잠시 뒤에 다시 해 보세요." : "오류 " + code + ": " + shorten(msg);
+            default:  return code >= 500
+                    ? "Gemini 서버에 문제가 있어요(HTTP " + code + (msg.isEmpty() ? "" : ": " + shorten(msg)) + "). 잠시 뒤에 다시 해 보세요."
+                    : "오류 " + code + ": " + shorten(msg);
         }
     }
 
