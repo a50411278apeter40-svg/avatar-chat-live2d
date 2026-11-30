@@ -443,6 +443,8 @@ void LAppModel::Update()
 
     _updateScheduler.OnLateUpdate(_model, deltaTimeSeconds);
 
+    ApplyOverrides();   // AI 챗봇이 정한 표정/제스처/입 모양 (Update 직전에 덮어쓴다)
+
     _model->Update();
 
 }
@@ -688,4 +690,35 @@ csmBool LAppModel::HasMocConsistencyFromFile(const csmChar* mocFileName)
     DeleteBuffer(buffer);
 
     return consistency;
+}
+
+
+// ---- 외부 파라미터 오버라이드(AI 챗봇) -----------------------------------------
+void LAppModel::SetOverrides(const char* const* names, const float* values, int n)
+{
+    std::lock_guard<std::mutex> lk(_overrideMutex);
+    for (int i = 0; i < n; i++)
+    {
+        auto it = _overrides.find(names[i]);
+        if (it == _overrides.end())
+        {
+            OverrideEntry e;
+            e.id = Csm::CubismFramework::GetIdManager()->GetId(names[i]);
+            e.value = values[i];
+            _overrides.emplace(std::string(names[i]), e);
+        }
+        else it->second.value = values[i];
+    }
+}
+
+void LAppModel::ApplyOverrides()
+{
+    if (_model == nullptr) return;
+    // 모델에 들어 있는 광고/QR 배너 파츠(Part31)는 항상 투명하게
+    if (_adPartIndex == -2)
+        _adPartIndex = _model->GetPartIndex(Csm::CubismFramework::GetIdManager()->GetId("Part31"));
+    if (_adPartIndex >= 0) _model->SetPartOpacity(_adPartIndex, 0.0f);
+
+    std::lock_guard<std::mutex> lk(_overrideMutex);
+    for (auto& kv : _overrides) _model->SetParameterValue(kv.second.id, kv.second.value);
 }

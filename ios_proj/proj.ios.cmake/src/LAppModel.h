@@ -1,3 +1,6 @@
+#include <map>
+#include <string>
+#include <mutex>
 /**
  * Copyright(c) Live2D Inc. All rights reserved.
  *
@@ -22,6 +25,10 @@
 class LAppModel : public Csm::CubismUserModel
 {
 public:
+    /// AI 챗봇이 표정/제스처/립싱크 값을 넣는 통로. 매 프레임 _model->Update() 직전에 적용된다.
+    void SetOverrides(const char* const* names, const float* values, int n);
+    void ApplyOverrides();
+
     /**
      * @brief コンストラクタ
      */
@@ -131,6 +138,10 @@ protected:
     void DoDraw();
 
 private:
+    struct OverrideEntry { Csm::CubismIdHandle id; float value; };
+    std::map<std::string, OverrideEntry> _overrides;
+    std::mutex _overrideMutex;
+    int _adPartIndex = -2;
     /**
      * @brief model3.jsonからモデルを生成する。<br>
      *         model3.jsonの記述に従ってモデル生成、モーション、物理演算などのコンポーネント生成を行う。
