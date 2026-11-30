@@ -362,7 +362,8 @@ class App:
                 self.events.put(("heard", "음성 인식 모델 없음 (글로만 대화)"))
                 return
             self.stt = STT(d, on_partial=lambda t: self.events.put(("heard", t)),
-                           on_final=lambda t, l: self.events.put(("heard_final", t)))
+                           on_final=lambda t, l: self.events.put(("heard_final", t)),
+                           on_status=lambda s: self.events.put(("stt_status", s)))
             self.events.put(("heard", ""))
             if self.cfg["mic_on_start"]:
                 self.events.put(("mic", True))
@@ -464,6 +465,11 @@ class App:
                 self.engine.set_speaking(False)
         elif kind == "turn_done":
             self._pending_turn_done = True
+        elif kind == "stt_status":
+            if ev[1]:
+                self.heard.config(text=ev[1][:150])
+            elif self.mic_on:
+                self.heard.config(text="🎤 듣는 중")
         elif kind == "heard":
             self.heard.config(text=("🎤 " + ev[1]) if ev[1] else "")
         elif kind == "heard_final":

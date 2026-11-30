@@ -36,11 +36,13 @@ class STT:
                  on_final: Callable[[str, str], None],        # (text, language)
                  compute_type: str = "int8", cpu_threads: int = 0,
                  silence_sec: float = 0.8, min_speech_sec: float = 0.35, max_speech_sec: float = 25.0,
-                 languages: Optional[list] = None):
+                 languages: Optional[list] = None,
+                 on_status: Optional[Callable[[str], None]] = None):
         from faster_whisper import WhisperModel
         self.model = WhisperModel(str(model_dir), device="cpu", compute_type=compute_type,
                                   cpu_threads=cpu_threads or 0)
         self.on_partial, self.on_final = on_partial, on_final
+        self.on_status = on_status or (lambda _m: None)
         self.silence_sec, self.min_speech_sec, self.max_speech_sec = silence_sec, min_speech_sec, max_speech_sec
         self.languages = languages or ["ko", "en"]
         self._q: "queue.Queue[np.ndarray]" = queue.Queue()
@@ -210,6 +212,7 @@ class STT:
                 if not in_speech:
                     in_speech, speech_start = True, clock
                     speech = list(pre)
+                    self.on_status("🎤 듣는 중…")        # 소리가 실제로 들어오고 있다는 표시
                 last_voice = clock
                 speech.append(blk)
                 if clock - last_partial > 1.6 and clock - speech_start > 1.2:   # 말하는 도중 중간 결과
@@ -226,7 +229,10 @@ class STT:
                         in_speech, speech = False, []
                         self.on_partial("")
                         if len(audio) / SAMPLE_RATE >= self.min_speech_sec:
+                            self.on_status("받아쓰는 중…")
                             self._finish(audio)
+                        else:
+                            self.on_status("너무 짧았어요")
 
     def _transcribe(self, audio: np.ndarray, beam: int):
         segs, info = self.model.transcribe(
@@ -251,16 +257,26 @@ class STT:
             text, _, _ = self._transcribe(audio[-SAMPLE_RATE * 12:], beam=1)
             if text and not _is_hallucination(text):
                 self.on_partial(text)
-        except Exception:
-            pass
+        except Exception as e:
+            # 예전에는 조용히 넘겨서 '마이크는 켜졌는데 아무 반응 없음' 증상의 원인을 알 수 없었다.
+            self.on_status(f"인식 오류: {type(e).__name__}: {str(e)[:80]}")
 
     def _finish(self, audio: np.ndarray):
         try:
             text, lang, conf = self._transcribe(audio, beam=3)
-        except Exception:
+        except Exception as e:
+            self.on_status(f"인식 오류: {type(e).__name__}: {str(e)[:80]}")
             return
-        if _is_hallucination(text) or conf < 0.30:
+        if not text.strip():
+            self.on_status("무슨 말인지 못 들었어요(조용했거나 너무 짧았어요)")
             return
+        if _is_hallucination(text):
+            self.on_status("다시 한 번 말해 주세요")
+            return
+        if conf < 0.15:                      # 작은 모델/짧은 발화도 살리도록 기준을 낮춘다
+            self.on_status(f"인식이 흐릿해요({conf:.2f}): {text[:30]}")
+            return
+        self.on_status("")
         self.on_final(text, lang)
 
 
