@@ -66,8 +66,16 @@ jobs:
 
       - name: IPA 만들기 (서명 안 됨)
         run: |
-          APP=$(find sdk/Samples/Metal/Demo/proj.ios.cmake/build -name "Demo.app" -path "*Release-iphoneos*" | head -1)
-          echo "APP=$APP"; test -d "$APP"
+          # CMake 가 앱을 bin/Demo/Release/ 에 만든다(Xcode 기본 Release-iphoneos 폴더가 아님)
+          APP=$(find sdk/Samples/Metal/Demo/proj.ios.cmake/build -name "Demo.app" -type d | head -1)
+          echo "APP=$APP"
+          if [ ! -d "$APP" ]; then echo "::error::Demo.app 을 찾지 못함. 빌드 산출물:"; find sdk/Samples/Metal/Demo/proj.ios.cmake/build -maxdepth 6 -name "*.app" ; exit 1; fi
+          echo "--- 앱 내용(모델/셰이더 포함 여부)"
+          ls "$APP" | head -30
+          test -f "$APP/Demo" || { echo "::error::실행 파일이 없음"; exit 1; }
+          file "$APP/Demo"
+          find "$APP" -name "Mahiro.model3.json" | grep -q . || { echo "::error::모델(Mahiro.model3.json)이 앱에 포함되지 않음"; find "$APP" -maxdepth 3 | head -40; exit 1; }
+          find "$APP" -name "*.metallib" | head -3
           mkdir -p Payload && cp -R "$APP" Payload/Avatar.app
           zip -qry Avatar-unsigned.ipa Payload
           ls -l Avatar-unsigned.ipa
