@@ -115,6 +115,9 @@ typedef NS_ENUM(NSUInteger, SelectTarget)
  */
 - (Csm::csmUint32)GetModelNum;
 
+/// AI 챗봇이 계산한 파라미터 값을 현재 모델에 전달한다(매 프레임).
+- (void)setAvatarParams:(const char* const*)names values:(const float*)values count:(int)n;
+
 /**
  * @brief   viewMatrixをセットする
  */

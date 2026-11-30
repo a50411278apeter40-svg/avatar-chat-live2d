@@ -536,4 +536,10 @@ Csm::csmString GetPath(CFURLRef url)
     _clearColorG = g;
     _clearColorB = b;
 }
+
+- (void)setAvatarParams:(const char* const*)names values:(const float*)values count:(int)n
+{
+    if (_models.GetSize() > 0 && _models[0] != NULL) _models[0]->SetOverrides(names, values, n);
+}
+
 @end

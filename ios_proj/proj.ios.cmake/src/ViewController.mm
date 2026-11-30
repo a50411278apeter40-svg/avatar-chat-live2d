@@ -22,6 +22,7 @@
 #import "LAppModel.h"
 #import "TouchManager.h"
 #import "MetalUIView.h"
+#import "Chat/ChatOverlay.h"
 #import <Math/CubismMatrix44.hpp>
 #import <Math/CubismViewMatrix.hpp>
 #import <Rendering/Metal/CubismRenderer_Metal.hpp>
@@ -42,6 +43,8 @@ using namespace LAppDefine;
 @property (nonatomic) Csm::CubismViewMatrix *viewMatrix;
 @property (nonatomic) int windowWidth;
 @property (nonatomic) int windowHeight;
+@property (nonatomic, retain) ChatOverlay *chat;   ///< AI 챗봇 UI와 아바타 동작
+@property (nonatomic) CFTimeInterval lastTick;
 
 @end
 
@@ -128,6 +131,10 @@ using namespace LAppDefine;
     Csm::Rendering::CubismRenderer_Metal::SetConstantSettings(_device);
 
     [self initializeScreen];
+
+    // AI 챗봇 UI(말풍선·입력창·설정)를 Metal 화면 위에 얹는다
+    self.chat = [[[ChatOverlay alloc] initWithHostView:self.view] autorelease];
+    self.lastTick = CACurrentMediaTime();
 }
 
 - (void)initializeScreen
@@ -504,6 +511,13 @@ using namespace LAppDefine;
 {
     LAppPal::UpdateTime();
 
+    // AI 챗봇 아바타 동작(표정·제스처·입 모양) 값을 계산해 모델에 전달한다. Live2D 업데이트 직전에 호출해야 한다.
+    {
+        CFTimeInterval now = CACurrentMediaTime();
+        [self.chat tick:(now - self.lastTick)];
+        self.lastTick = now;
+    }
+
     id <MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
     id<CAMetalDrawable> currentDrawable = [layer nextDrawable];
 
@@ -532,8 +546,15 @@ using namespace LAppDefine;
     [commandBuffer commit];
 }
 
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    [self.chat layout];
+}
+
 - (void)dealloc
 {
+    self.chat = nil;
     [self releaseView];
     [super dealloc];
 }

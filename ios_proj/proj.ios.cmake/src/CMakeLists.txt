@@ -32,6 +32,8 @@ target_sources(${APP_NAME}
     ${CMAKE_CURRENT_SOURCE_DIR}/MetalView.h
     ${CMAKE_CURRENT_SOURCE_DIR}/MetalView.m
     ${CMAKE_CURRENT_SOURCE_DIR}/Shaders
+    ${CMAKE_CURRENT_SOURCE_DIR}/ChatAssets/system_prompt.txt
+    ${CMAKE_CURRENT_SOURCE_DIR}/ChatAssets/motion_data.json
     # ---- AI 챗봇 계층 (Gemini 스트리밍, 도구, 아바타 동작) ----
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/StreamParser.h
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/StreamParser.mm
@@ -43,6 +45,12 @@ target_sources(${APP_NAME}
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/GeminiClient.mm
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/Tools.h
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/Tools.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatStore.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatStore.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatController.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatController.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatOverlay.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatOverlay.mm
 )
 
 # 샘플은 ARC 가 꺼져 있다(수동 retain/release). 새로 만든 Chat 파일은 ARC 로 작성했으므로 파일 단위로만 켠다.
@@ -52,12 +60,17 @@ set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/Tool.mm
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/GeminiClient.mm
     ${CMAKE_CURRENT_SOURCE_DIR}/Chat/Tools.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatStore.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatController.mm
+    ${CMAKE_CURRENT_SOURCE_DIR}/Chat/ChatOverlay.mm
   PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/Shaders PROPERTIES MACOSX_PACKAGE_LOCATION Shaders)
 
 set(RESOURCE_FILES
   ${CMAKE_CURRENT_SOURCE_DIR}/Shaders
+  ${CMAKE_CURRENT_SOURCE_DIR}/ChatAssets/system_prompt.txt
+  ${CMAKE_CURRENT_SOURCE_DIR}/ChatAssets/motion_data.json
 )
 
 set_target_properties(${APP_NAME} PROPERTIES
