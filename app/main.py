@@ -54,7 +54,7 @@ def is_wine() -> bool:
 
 # ------------------------------------------------------------------ 설정
 DEFAULT_CFG = {
-    "gemini_api_key": "", "model": "gemini-3.5-flash", "voice": "ko-KR-SunHiNeural",
+    "gemini_api_key": "", "model": "gemma-4-31b-it", "voice": "ko-KR-SunHiNeural",
     "stt_model": "auto",            # auto | small | base
     "mic_on_start": False, "overlay_mode": "auto", "width": 300, "height": 420,
     "latency_ms": 60, "tts_rate": "+0%", "persona": "",
@@ -71,6 +71,9 @@ def load_cfg() -> dict:
                 cfg.update(json.loads(p.read_text(encoding="utf-8")))
             except Exception:
                 pass
+    # 예전 기본 모델이 설정 파일에 남아 있으면 새 기본 모델로 옮긴다(사용자가 직접 고른 다른 모델은 건드리지 않는다).
+    if str(cfg.get("model", "")).strip() in ("gemini-3.5-flash", "gemini-3.8-flash", ""):
+        cfg["model"] = DEFAULT_CFG["model"]
     env = USR / ".env"
     if env.exists():
         for line in env.read_text(encoding="utf-8").splitlines():
