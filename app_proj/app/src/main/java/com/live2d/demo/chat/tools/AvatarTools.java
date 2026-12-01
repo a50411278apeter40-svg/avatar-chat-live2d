@@ -13,7 +13,7 @@ import java.util.List;
 public final class AvatarTools {
     private AvatarTools() { }
 
-    public static final List<String> GESTURES = Arrays.asList("nod", "shake_head", "tilt_head", "wave", "bow", "look_left", "look_right", "look_up", "look_down", "blink", "shrug", "lean_in", "wave_right", "wave_left", "wave_both", "raise_right_hand", "raise_left_hand", "raise_both_hands", "cheer", "hello_shy", "goodbye", "clap", "pointing", "hands_up_surprise", "hug_self", "nod_big", "nod_small", "nod_slow", "shake_slow", "tilt_right", "tilt_left", "curious", "sway_happy", "bounce", "dance_sway", "dance_spin_look", "look_around", "peek_left", "peek_right", "bow_deep", "thinking_hmm", "shy_hide", "laugh", "sad_droop", "angry_stomp", "sleepy_nod", "wink_tilt", "hair_flip", "flower_wiggle", "stretch", "greet_formal", "excited_jump", "no_no", "yes_hand", "whisper", "facepalm_oops");
+    public static final List<String> GESTURES = Arrays.asList("nod", "shake_head", "tilt_head", "wave", "bow", "look_left", "look_right", "look_up", "look_down", "blink", "shrug", "lean_in", "cheer", "hello_shy", "goodbye", "pointing", "hands_up_surprise", "hug_self", "nod_big", "nod_small", "nod_slow", "shake_slow", "tilt_right", "tilt_left", "curious", "sway_happy", "bounce", "dance_sway", "dance_spin_look", "look_around", "peek_left", "peek_right", "bow_deep", "thinking_hmm", "shy_hide", "laugh", "sad_droop", "angry_stomp", "sleepy_nod", "wink_tilt", "hair_flip", "flower_wiggle", "stretch", "excited_jump", "whisper", "facepalm_oops");
     public static final List<String> EMOTIONS = Arrays.asList("neutral", "happy", "sad", "angry", "surprised", "shy", "thinking", "sleepy", "smug", "worried");
 
     /** 동작을 UI 스레드에서 실행해 주는 통로(안드로이드에서는 Handler.post). */
