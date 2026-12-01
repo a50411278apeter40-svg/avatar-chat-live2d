@@ -132,7 +132,7 @@ void LAppMinimumLive2DManager::OnUpdate() const
 
     // FRAMEDUMP: 디버그용. 60번째 프레임에서 화면을 90x200 으로 줄여 base64 로 trace 파일에 기록(에뮬레이터 시험에서 복원해 확인)
     static int s_frame = 0; s_frame++;
-    if (s_frame == 60 && width > 0 && height > 0)
+    if (s_frame == 3 && width > 0 && height > 0)
     {
         std::vector<unsigned char> px((size_t)width * height * 4);
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
