@@ -64,7 +64,7 @@ for pkg in ("imageio_ffmpeg", "arxiv", "playwright", "langchain_community", "lan
         pass
 
 hidden += collect_submodules("langchain_google_genai") + collect_submodules("google.genai") + collect_submodules("OpenGL")
-hidden += collect_submodules("langchain_community.tools.playwright") + collect_submodules("langchain_community.agent_toolkits") + collect_submodules("langchain_experimental.tools") + collect_submodules("playwright") + collect_submodules("ddgs") + collect_submodules("wikipedia") + collect_submodules("pyautogui") + ["pyperclip", "extra_tools", "pyscreeze", "pymsgbox", "pytweening", "mouseinfo", "arxiv", "feedparser", "psutil", "imageio_ffmpeg", "bs4", "lxml", "lxml.etree", "lxml.html"]
+hidden += collect_submodules("langchain_community.tools.playwright") + collect_submodules("langchain_community.agent_toolkits") + collect_submodules("langchain_experimental.tools") + collect_submodules("playwright") + collect_submodules("ddgs") + collect_submodules("wikipedia") + collect_submodules("pyautogui") + ["pyperclip", "extra_tools", "file_reader", "attachments", "conversations", "more_tools", "chat_window", "pypdf", "docx", "openpyxl", "pptx", "striprtf", "chardet", "xlrd", "olefile", "pyscreeze", "pymsgbox", "pytweening", "mouseinfo", "arxiv", "feedparser", "psutil", "imageio_ffmpeg", "bs4", "lxml", "lxml.etree", "lxml.html"]
 hidden += ["crashlog", "chat_history", "supertonic", "onnxruntime", "OpenGL.platform.win32", "OpenGL.platform.glx", "tkinter", "tkinter.font", "sounddevice", "_cffi_backend",
            "avatar_tools", "prompts", "stream_parser", "agent", "tts", "stt", "player", "lipsync", "motion_engine", "overlay", "bubble"]
 

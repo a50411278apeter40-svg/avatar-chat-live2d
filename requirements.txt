@@ -25,3 +25,11 @@ lxml
 arxiv>=2.1,<3
 psutil
 imageio-ffmpeg
+pypdf
+python-docx
+openpyxl
+python-pptx
+striprtf
+chardet
+xlrd
+olefile

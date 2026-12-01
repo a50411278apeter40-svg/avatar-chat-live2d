@@ -63,7 +63,7 @@ def scan_model(models_dir: Path) -> ModelCatalog:
 # 아바타 쪽 실행은 콜백(dispatch)으로 주입된다. 도구는 "큐에 넣기"만 하고,
 # 실제 실행 시점은 TTS 문장 재생 타이밍과 맞춰 UI가 결정한다.
 EMOTIONS = ["neutral", "happy", "sad", "angry", "surprised", "shy", "thinking", "sleepy", "smug", "worried"]
-GESTURES = ["nod", "shake_head", "tilt_head", "wave", "bow", "look_left", "look_right", "look_up", "look_down", "blink", "shrug", "lean_in"]
+from motion_engine import GESTURE_NAMES as GESTURES    # 제스처 목록은 엔진 한 곳에서만 정의한다(확장 제스처 포함)
 
 
 class MotionArgs(BaseModel):

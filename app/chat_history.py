@@ -54,6 +54,11 @@ def msg_to_dict(m: BaseMessage) -> dict:
     d = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "content": _strip_media(m.content)}
     if isinstance(m, HumanMessage):
         d["role"] = "user"
+        atts = (getattr(m, "additional_kwargs", None) or {}).get("atts")
+        if atts:
+            d["atts"] = atts                       # 업로드한 파일 정보(이름·경로·종류). 이미지 데이터 자체는 파일로 따로 있다.
+        if (getattr(m, "additional_kwargs", None) or {}).get("shown"):
+            d["shown"] = m.additional_kwargs["shown"]     # 화면에 보이는 원래 글(첨부 안내 문구를 뺀 것)
     elif isinstance(m, AIMessage):
         d["role"] = "ai"
         if getattr(m, "tool_calls", None):
@@ -73,6 +78,14 @@ def msg_to_dict(m: BaseMessage) -> dict:
 def dict_to_msg(d: dict) -> Optional[BaseMessage]:
     r, c = d.get("role"), d.get("content", "")
     if r == "user":
+        atts = d.get("atts") or []
+        if atts:
+            # 복원할 때는 영상·오디오·이미지를 다시 인코딩하지 않는다(시작이 느려지고 토큰이 크게 든다).
+            # 첨부 이름만 글로 남기고, 다시 볼 필요가 있으면 AI 가 media_read / read_uploaded_file 로 열어 본다.
+            shown = d.get("shown") or c
+            names = ", ".join(a.get("name", "?") for a in atts)
+            note = f"{shown}\n[이전에 올린 파일: {names} — 다시 봐야 하면 media_read 또는 read_uploaded_file 도구를 쓰세요]"
+            return HumanMessage(content=note, additional_kwargs={"atts": atts, "shown": shown})
         return HumanMessage(content=c)
     if r == "ai":
         calls = [{"name": x["name"], "args": x.get("args", {}), "id": x["id"], "type": "tool_call"}

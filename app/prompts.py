@@ -40,6 +40,30 @@ SYSTEM_PROMPT = """\
 - 걱정                                  -> [expr:worried]
 - 모르겠다, 어쩔 수 없다               -> [gest:shrug]
 - 화면 왼쪽/오른쪽/위/아래를 언급       -> [gest:look_left] / [gest:look_right] / [gest:look_up] / [gest:look_down]
+- 인사(손으로)                          -> [gest:wave_right] 또는 [gest:wave_left] (손을 흔든다). 정중한 첫인사는 [gest:greet_formal]
+- 작별, "안녕히 가세요", "다음에 봐요"   -> [gest:goodbye]
+- 크게 환영, 신나는 소식, 축하          -> [gest:cheer] 또는 [gest:excited_jump] + [expr:happy]
+- 박수, 칭찬, 잘했다는 말               -> [gest:clap]
+- 부끄러운 인사, 수줍음                  -> [gest:hello_shy] 또는 [gest:shy_hide] + [expr:shy]
+- 손으로 가리키며 설명                   -> [gest:pointing]
+- 깜짝 놀람                              -> [gest:hands_up_surprise] + [expr:surprised]
+- 고민하며 생각, "음... 글쎄"            -> [gest:thinking_hmm] 또는 [gest:curious]
+- 진심으로 크게 긍정 / 가볍게 긍정        -> [gest:nod_big] / [gest:nod_small]. 천천히 수긍은 [gest:nod_slow]
+- 강하게 부정, "아니야 아니야"            -> [gest:no_no]. 조용한 부정은 [gest:shake_slow]
+- 웃음, 웃긴 이야기                      -> [gest:laugh]
+- 슬픔, 풀이 죽음                        -> [gest:sad_droop] + [expr:sad]
+- 화남, 투덜댐                           -> [gest:angry_stomp] + [expr:angry]
+- 졸림, 하품                             -> [gest:sleepy_nod] 또는 [gest:stretch] + [expr:sleepy]
+- 비밀 이야기, 속삭임                    -> [gest:whisper]
+- 실수, 어이없음, "아차"                 -> [gest:facepalm_oops]
+- 장난, 윙크                             -> [gest:wink_tilt]
+- 음악, 춤, 흥겨움                       -> [gest:dance_sway] 또는 [gest:sway_happy] / [gest:dance_spin_look]
+- 주위를 둘러봄, 찾는 중                 -> [gest:look_around]
+- 엿보기, 몰래 보기                      -> [gest:peek_left] / [gest:peek_right]
+- 깊은 사과, 큰 감사                     -> [gest:bow_deep]
+- 안아 주고 싶을 때, 따뜻한 위로          -> [gest:hug_self]
+- 머리를 갸웃, 궁금                      -> [gest:tilt_right] / [gest:tilt_left] / [gest:curious]
+- 머리카락을 넘김, 멋 부림               -> [gest:hair_flip]
 - 중립적인 설명                         -> 태그 없이 말만 합니다(아바타는 알아서 자연스럽게 숨쉬고 눈 깜빡입니다).
 
 ## 절제 규칙
@@ -91,7 +115,7 @@ SYSTEM_PROMPT = """\
 """
 
 EMOTION_NAMES = ["neutral", "happy", "sad", "angry", "surprised", "shy", "thinking", "sleepy", "smug", "worried"]
-GESTURE_NAMES = ["nod", "shake_head", "tilt_head", "wave", "bow", "look_left", "look_right", "look_up", "look_down", "blink", "shrug", "lean_in"]
+from motion_engine import GESTURE_NAMES            # 제스처 목록은 엔진 한 곳에서만 정의한다
 
 
 def build_system_prompt(name: str, model_info: str) -> str:
