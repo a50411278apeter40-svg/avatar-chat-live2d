@@ -9,6 +9,8 @@
 #include "JniBridgeC.hpp"
 #include <string>
 #include <GLES2/gl2.h>
+#include <vector>
+#include <cstdio>
 #include <Rendering/CubismRenderer.hpp>
 #include <Rendering/OpenGL/CubismOffscreenManager_OpenGLES2.hpp>
 #include "LAppPal.hpp"
@@ -127,6 +129,31 @@ void LAppMinimumLive2DManager::OnUpdate() const
     model->Update();
     if (s_first) JniBridgeC::Trace("9.첫 프레임 Draw");
     model->Draw(projection);
+
+    // FRAMEDUMP: 디버그용. 60번째 프레임에서 화면을 90x200 으로 줄여 base64 로 trace 파일에 기록(에뮬레이터 시험에서 복원해 확인)
+    static int s_frame = 0; s_frame++;
+    if (s_frame == 60 && width > 0 && height > 0)
+    {
+        std::vector<unsigned char> px((size_t)width * height * 4);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        const int OW = 90, OH = 200;
+        static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string rgb; rgb.reserve(OW * OH * 3);
+        for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++)
+        {
+            int sx = x * width / OW, sy = (OH - 1 - y) * height / OH; // GL 은 아래부터라 뒤집는다
+            const unsigned char* q = &px[((size_t)sy * width + sx) * 4];
+            rgb.push_back((char)q[0]); rgb.push_back((char)q[1]); rgb.push_back((char)q[2]);
+        }
+        std::string out; out.reserve(rgb.size() * 4 / 3 + 8);
+        for (size_t i = 0; i < rgb.size(); i += 3)
+        {
+            unsigned v = ((unsigned char)rgb[i] << 16) | ((i + 1 < rgb.size() ? (unsigned char)rgb[i + 1] : 0) << 8) | (i + 2 < rgb.size() ? (unsigned char)rgb[i + 2] : 0);
+            out.push_back(B64[(v >> 18) & 63]); out.push_back(B64[(v >> 12) & 63]); out.push_back(B64[(v >> 6) & 63]); out.push_back(B64[v & 63]);
+        }
+        std::string line = std::string("FRAMEDUMP ") + std::to_string(width) + "x" + std::to_string(height) + " " + out;
+        JniBridgeC::Trace(line.c_str());
+    }
     if (s_first) { JniBridgeC::Trace("10.첫 프레임 완료"); s_first = false; }///< 参照渡しなのでprojectionは変質する
 
     // モデル1体描画前コール
