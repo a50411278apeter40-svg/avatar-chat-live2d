@@ -4,7 +4,8 @@
   "Moc": "Mahiro.moc3",
   "Textures": [
    "texture_00.png",
-   "texture_01.png"
+   "texture_01.png",
+   "texture_02.png"
   ],
   "Physics": "Mahiro.physics3.json",
   "DisplayInfo": "Mahiro.cdi3.json"
