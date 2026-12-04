@@ -154,7 +154,7 @@ public final class FileReader {
                     int shown = 0;
                     for (String n : names) {
                         ZipEntry e = z.getEntry(n);
-                        sb.append("- ").append(n).append(e.isDirectory() ? "/" : " (" + humanSize(e.getSize()) + ")").append("\n");
+                        sb.append("- ").append(e.isDirectory() ? (n.endsWith("/") ? n.substring(0, n.length() - 1) : n) + "/" : n + " (" + humanSize(e.getSize()) + ")").append("\n");   // zip 의 폴더 항목 이름은 이미 / 로 끝난다
                         if (++shown >= 300) { sb.append("… 이하 생략\n"); break; }
                     }
                     sb.append("안의 파일 하나를 읽으려면 read_uploaded_zip_member(name, member) 를 쓰세요.");

@@ -1,6 +1,7 @@
 #import "GeminiClient.h"
 
 @implementation GeminiMessage
+- (instancetype)init { if ((self = [super init])) _atts = [NSMutableArray array]; return self; }
 + (instancetype)role:(NSString *)role text:(NSString *)text { GeminiMessage *m = [GeminiMessage new]; m.role = role; m.text = text; return m; }
 + (instancetype)role:(NSString *)role parts:(NSArray *)parts { GeminiMessage *m = [GeminiMessage new]; m.role = role; m.text = @""; m.rawParts = parts; return m; }
 @end

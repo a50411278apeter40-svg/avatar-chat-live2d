@@ -6,6 +6,7 @@
 @property (nonatomic, copy) NSString *role;                 // user | model
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, strong) NSArray *rawParts;            // 있으면 text 대신 이 파트 배열을 그대로 보낸다
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *atts;   // 사용자가 올린 파일 메타(name·path·size·kind·t). 내용은 대화 폴더 files/ 에 있다
 + (instancetype)role:(NSString *)role text:(NSString *)text;
 + (instancetype)role:(NSString *)role parts:(NSArray *)parts;
 @end

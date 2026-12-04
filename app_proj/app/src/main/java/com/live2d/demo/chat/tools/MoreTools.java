@@ -322,19 +322,36 @@ public final class MoreTools {
     /** 파이썬 '{v:g}' (유효숫자 6자리, 불필요한 0 제거) */
     static String g(double v) { return gp(v, 6); }
 
+    /** 정확한 이진 값(BigDecimal(double))을 기준으로 소수 digits 자리까지 반올림한다. 파이썬·C printf 와 같다(자바 String.format 은 HALF_UP 이라 273.15 → 273.2 로 어긋난다). */
+    static String fixed(double v, int digits) {
+        return new java.math.BigDecimal(v).setScale(Math.max(0, digits), java.math.RoundingMode.HALF_EVEN).toPlainString();
+    }
+
+    /** 정확한 이진 값 기준 지수 표기(d.ddde+XX). 유효숫자 sig 자리. */
+    static String sci(double v, int sig) {
+        java.math.BigDecimal bd = new java.math.BigDecimal(Math.abs(v)).round(new java.math.MathContext(sig, java.math.RoundingMode.HALF_EVEN));
+        String digits = bd.unscaledValue().toString();
+        int exp = bd.precision() - bd.scale() - 1;
+        while (digits.length() < sig) digits += "0";
+        digits = digits.substring(0, sig);
+        String m = sig > 1 ? digits.charAt(0) + "." + digits.substring(1) : digits;
+        return (v < 0 ? "-" : "") + m + "e" + (exp < 0 ? "-" : "+") + (Math.abs(exp) < 10 ? "0" : "") + Math.abs(exp);
+    }
+
     static String gp(double v, int p) {
         if (v == 0) return "0";
         if (Double.isNaN(v) || Double.isInfinite(v)) return String.valueOf(v);
-        int exp = (int) Math.floor(Math.log10(Math.abs(v)));
+        // 반올림 뒤의 지수로 표기 방식을 정한다(99999.95 → 반올림하면 1e+05 가 되는 경우까지 파이썬 %g 와 같게)
+        java.math.BigDecimal r = new java.math.BigDecimal(Math.abs(v)).round(new java.math.MathContext(p, java.math.RoundingMode.HALF_EVEN));
+        int exp = r.precision() - r.scale() - 1;
         String s;
         if (exp < -4 || exp >= p) {
-            s = String.format(Locale.US, "%." + (p - 1) + "e", v);
+            s = sci(v, p);
             String[] parts = s.split("e");
             String m = parts[0].contains(".") ? parts[0].replaceAll("0+$", "").replaceAll("\\.$", "") : parts[0];
-            int ex = Integer.parseInt(parts[1]);
-            return m + "e" + (ex < 0 ? "-" : "+") + (Math.abs(ex) < 10 ? "0" : "") + Math.abs(ex);
+            return m + "e" + parts[1];
         }
-        s = String.format(Locale.US, "%." + Math.max(0, p - 1 - exp) + "f", v);
+        s = fixed(v, Math.max(0, p - 1 - exp));
         if (s.contains(".")) s = s.replaceAll("0+$", "").replaceAll("\\.$", "");
         return s;
     }
@@ -420,7 +437,7 @@ public final class MoreTools {
         Matcher wm = Pattern.compile("[\\p{L}\\p{N}_가-힣]+").matcher(text);
         while (wm.find()) words.add(wm.group());
         Map<String, Integer> freq = new LinkedHashMap<>();
-        for (String w : words) if (w.length() > 1) freq.merge(w.toLowerCase(Locale.ROOT), 1, Integer::sum);
+        for (String w : words) if (w.codePointCount(0, w.length()) > 1) freq.merge(w.toLowerCase(Locale.ROOT), 1, Integer::sum);   // 파이썬 len(w) > 1
         List<Map.Entry<String, Integer>> es = new ArrayList<>(freq.entrySet());
         // 파이썬 Counter.most_common: 횟수 내림차순, 같으면 처음 나온 순서
         List<Map.Entry<String, Integer>> sorted = new ArrayList<>(es);
@@ -429,10 +446,11 @@ public final class MoreTools {
         for (int i = 0; i < Math.min(8, sorted.size()); i++) tops.append(i > 0 ? ", " : "").append(sorted.get(i).getKey()).append("(").append(sorted.get(i).getValue()).append(")");
         int sents = 0;
         for (String p : text.split("[.!?。！？]+\\s*|\\n+")) if (!p.trim().isEmpty()) sents++;
-        int noSpace = text.replaceAll("\\s", "").length();
+        String ns = text.replaceAll("(?U)\\s", "");      // (?U): 파이썬처럼 유니코드 공백(\u00a0, \u2028 등)도 공백으로 본다
+        int noSpace = ns.codePointCount(0, ns.length());      // 파이썬 len() 처럼 이모지 같은 글자 하나를 1자로 센다
         int lines = 1;
         for (int i = 0; i < text.length(); i++) if (text.charAt(i) == '\n') lines++;
-        return "글자 " + text.length() + "자(공백 제외 " + noSpace + "자), 단어 " + words.size() + "개, 줄 " + lines + "줄, 문장 " + sents + "개\n자주 나온 단어: " + tops;
+        return "글자 " + text.codePointCount(0, text.length()) + "자(공백 제외 " + noSpace + "자), 단어 " + words.size() + "개, 줄 " + lines + "줄, 문장 " + sents + "개\n자주 나온 단어: " + tops;
     }
 
     static String randomPick(String action, int min, int max, String options, int count) {
@@ -463,15 +481,108 @@ public final class MoreTools {
         }
     }
 
+
+    /**
+     * base64 풀기. exe 의 파이썬 base64.b64decode(text + '=' * (-len(text) % 4)).decode('utf-8', 'replace') 를 그대로 옮겼다.
+     * 알고리즘은 CPython Modules/binascii.c 의 binascii_a2b_base64_impl(strict_mode=0).
+     */
+    static String b64decode(String text) {
+        for (int i = 0; i < text.length(); i++) if (text.charAt(i) > 127) return "오류: ValueError: string argument should contain only ASCII characters";
+        int pad = Math.floorMod(-text.codePointCount(0, text.length()), 4);
+        StringBuilder in = new StringBuilder(text);
+        for (int i = 0; i < pad; i++) in.append('=');
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        int quadPos = 0, leftchar = 0, pads = 0;
+        boolean done = false;      // 패딩이 완성돼 끝난 경우(오류 검사를 건너뛴다. CPython 의 goto done)
+        loop:
+        for (int i = 0; i < in.length(); i++) {
+            char ch = in.charAt(i);
+            if (ch == '=') {
+                if (quadPos >= 2 && quadPos + ++pads >= 4) { done = true; break loop; }      // 패딩이 끝나면 뒤는 무시
+                continue;
+            }
+            int v = B64VAL(ch);
+            if (v < 0) continue;                                             // 알파벳 밖 글자는 건너뛴다
+            pads = 0;
+            switch (quadPos) {
+                case 0: quadPos = 1; leftchar = v; break;
+                case 1: quadPos = 2; out.write(((leftchar << 2) | (v >> 4)) & 0xff); leftchar = v & 0x0f; break;
+                case 2: quadPos = 3; out.write(((leftchar << 4) | (v >> 2)) & 0xff); leftchar = v & 0x03; break;
+                default: quadPos = 0; out.write(((leftchar << 6) | v) & 0xff); leftchar = 0; break;
+            }
+        }
+        if (!done && quadPos != 0) {
+            if (quadPos == 1) return "오류: Error: Invalid base64-encoded string: number of data characters (" + (out.size() / 3 * 4 + 1) + ") cannot be 1 more than a multiple of 4";
+            return "오류: Error: Incorrect padding";
+        }
+        return pyUtf8Replace(out.toByteArray());
+    }
+
+    private static int B64VAL(char c) {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    }
+
+    /**
+     * 파이썬 bytes.decode('utf-8', 'replace') 와 같게: 잘못된 바이트 '부분'마다 U+FFFD 하나(최대 부분 시퀀스 규칙).
+     * 자바 new String(…, UTF_8) 도 같은 규칙(Unicode 권장 'maximal subpart')을 쓰지만 확실히 하려고 직접 구현한다.
+     */
+    static String pyUtf8Replace(byte[] b) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0, n = b.length;
+        while (i < n) {
+            int c = b[i] & 0xff;
+            if (c < 0x80) { sb.append((char) c); i++; continue; }
+            int need, lo = 0x80, hi = 0xBF, cp;
+            if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1F; }
+            else if (c == 0xE0) { need = 2; cp = c & 0x0F; lo = 0xA0; }
+            else if (c >= 0xE1 && c <= 0xEC || c == 0xEE || c == 0xEF) { need = 2; cp = c & 0x0F; }
+            else if (c == 0xED) { need = 2; cp = c & 0x0F; hi = 0x9F; }
+            else if (c == 0xF0) { need = 3; cp = c & 0x07; lo = 0x90; }
+            else if (c >= 0xF1 && c <= 0xF3) { need = 3; cp = c & 0x07; }
+            else if (c == 0xF4) { need = 3; cp = c & 0x07; hi = 0x8F; }
+            else { sb.append('\uFFFD'); i++; continue; }
+            int j = i + 1, k = 0;
+            for (; k < need; k++, j++) {
+                if (j >= n) break;
+                int d = b[j] & 0xff;
+                if (d < (k == 0 ? lo : 0x80) || d > (k == 0 ? hi : 0xBF)) break;
+                cp = (cp << 6) | (d & 0x3F);
+            }
+            if (k < need) { sb.append('\uFFFD'); i = j; continue; }    // 끊긴 부분 전체를 FFFD 하나로
+            sb.appendCodePoint(cp);
+            i = j;
+        }
+        return sb.toString();
+    }
+
+    /** URL 풀기. 파이썬 urllib.parse.unquote 와 같은 동작: '+' 는 그대로(공백 아님), 잘못된 '%' 는 그대로 두고, 깨진 UTF-8 은 U+FFFD. */
+    static String urlDecode(String text) {
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        byte[] src = text.getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < src.length; i++) {
+            // '%' 뒤에 16진수 두 자리(i+1, i+2)가 모두 있을 때만 바이트로 푼다 → 마지막 인덱스는 i+2 <= src.length-1
+            if (src[i] == '%' && i + 2 <= src.length - 1 && Character.digit(src[i + 1], 16) >= 0 && Character.digit(src[i + 2], 16) >= 0) {
+                bo.write(Character.digit(src[i + 1], 16) * 16 + Character.digit(src[i + 2], 16));
+                i += 2;
+            } else bo.write(src[i]);
+        }
+        return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+    }
+
     static String hex(byte[] b) { StringBuilder s = new StringBuilder(); for (byte x : b) s.append(String.format("%02x", x)); return s.toString(); }
 
     static String encodeDecode(String action, String text) {
         try {
             switch (action) {
                 case "base64_encode": return java.util.Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8));
-                case "base64_decode": return new String(java.util.Base64.getDecoder().decode(text.trim()), StandardCharsets.UTF_8);
+                case "base64_decode": return b64decode(text);
                 case "url_encode": return java.net.URLEncoder.encode(text, "UTF-8").replace("+", "%20");
-                case "url_decode": return java.net.URLDecoder.decode(text, "UTF-8");
+                case "url_decode": return urlDecode(text);
                 case "md5": return hex(MessageDigest.getInstance("MD5").digest(text.getBytes(StandardCharsets.UTF_8)));
                 case "sha1": return hex(MessageDigest.getInstance("SHA-1").digest(text.getBytes(StandardCharsets.UTF_8)));
                 case "sha256": return hex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));

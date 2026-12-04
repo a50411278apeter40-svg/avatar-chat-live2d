@@ -8,6 +8,14 @@ static const NSInteger kKeepTurns = 4;      // 요약하지 않고 원문 유지
     NSMutableArray<GeminiMessage *> *_messages;
 }
 - (NSMutableArray<GeminiMessage *> *)messages { return _messages; }
++ (NSInteger)keepAttTurns { return 2; }
+
+/// 저장된 한 줄({role,text,atts?}) 에서 메시지를 만든다.
++ (GeminiMessage *)messageFrom:(NSDictionary *)m {
+    GeminiMessage *g = [GeminiMessage role:m[@"role"] text:m[@"text"]];
+    if ([m[@"atts"] isKindOfClass:NSArray.class]) for (id x in m[@"atts"]) if ([x isKindOfClass:NSDictionary.class]) [g.atts addObject:x];
+    return g;
+}
 
 - (instancetype)initWithDir:(NSString *)dir {
     if ((self = [super init])) {
@@ -27,7 +35,7 @@ static const NSInteger kKeepTurns = 4;      // 요약하지 않고 원문 유지
             NSDictionary *o = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
             if ([o isKindOfClass:NSDictionary.class]) {
                 _summary = o[@"summary"] ?: @"";
-                for (NSDictionary *m in o[@"messages"]) if (m[@"role"] && m[@"text"]) [_messages addObject:[GeminiMessage role:m[@"role"] text:m[@"text"]]];
+                for (NSDictionary *m in o[@"messages"]) if (m[@"role"] && m[@"text"]) [_messages addObject:[ChatStore messageFrom:m]];
                 [self normalize];
                 return;
             }
@@ -43,7 +51,7 @@ static const NSInteger kKeepTurns = 4;      // 요약하지 않고 원문 유지
     for (NSString *ln in [all componentsSeparatedByString:@"\n"]) {
         if (!ln.length) continue;
         NSDictionary *m = [NSJSONSerialization JSONObjectWithData:[ln dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
-        if ([m isKindOfClass:NSDictionary.class] && m[@"role"] && m[@"text"]) [list addObject:[GeminiMessage role:m[@"role"] text:m[@"text"]]];
+        if ([m isKindOfClass:NSDictionary.class] && m[@"role"] && m[@"text"]) [list addObject:[ChatStore messageFrom:m]];
     }
     NSInteger from = MAX(0, (NSInteger)list.count - 40);
     [_messages addObjectsFromArray:[list subarrayWithRange:NSMakeRange(from, list.count - from)]];
@@ -54,19 +62,28 @@ static const NSInteger kKeepTurns = 4;      // 요약하지 않고 원문 유지
 - (void)normalize {
     NSMutableArray<GeminiMessage *> *out = [NSMutableArray array];
     for (GeminiMessage *m in _messages) {
-        if ([[m.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0) continue;
+        if ([[m.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0 && m.atts.count == 0) continue;
         if (out.count == 0) { if (![m.role isEqualToString:@"user"]) continue; [out addObject:m]; continue; }
         GeminiMessage *last = out.lastObject;
-        if ([last.role isEqualToString:m.role]) [out replaceObjectAtIndex:out.count - 1 withObject:[GeminiMessage role:m.role text:[NSString stringWithFormat:@"%@\n%@", last.text, m.text]]];
+        if ([last.role isEqualToString:m.role]) {      // 같은 역할이 연속이면 합친다(첨부도 함께)
+            GeminiMessage *merged = [GeminiMessage role:m.role text:[NSString stringWithFormat:@"%@\n%@", last.text, m.text]];
+            [merged.atts addObjectsFromArray:last.atts]; [merged.atts addObjectsFromArray:m.atts];
+            [out replaceObjectAtIndex:out.count - 1 withObject:merged];
+        }
         else [out addObject:m];
     }
     [_messages setArray:out];
 }
 
-- (void)add:(NSString *)role text:(NSString *)text {
+- (void)add:(NSString *)role text:(NSString *)text { [self add:role text:text atts:nil]; }
+
+- (void)add:(NSString *)role text:(NSString *)text atts:(NSArray<NSDictionary *> *)atts {
     @synchronized (self) {
-        [_messages addObject:[GeminiMessage role:role text:text]];
-        NSDictionary *rec = @{@"t": @((long long)(NSDate.date.timeIntervalSince1970 * 1000)), @"role": role, @"text": text};
+        GeminiMessage *gm = [GeminiMessage role:role text:text];
+        if (atts) [gm.atts addObjectsFromArray:atts];
+        [_messages addObject:gm];
+        NSMutableDictionary *rec = [@{@"t": @((long long)(NSDate.date.timeIntervalSince1970 * 1000)), @"role": role, @"text": text} mutableCopy];
+        if (atts.count) rec[@"atts"] = atts;
         NSData *j = [NSJSONSerialization dataWithJSONObject:rec options:0 error:nil];
         if (!j) return;
         NSMutableData *line = [j mutableCopy]; [line appendBytes:"\n" length:1];
@@ -79,7 +96,11 @@ static const NSInteger kKeepTurns = 4;      // 요약하지 않고 원문 유지
 - (void)save {
     @synchronized (self) {
         NSMutableArray *a = [NSMutableArray array];
-        for (GeminiMessage *m in _messages) [a addObject:@{@"role": m.role, @"text": m.text}];
+        for (GeminiMessage *m in _messages) {
+            NSMutableDictionary *o = [@{@"role": m.role, @"text": m.text} mutableCopy];
+            if (m.atts.count) o[@"atts"] = m.atts;
+            [a addObject:o];
+        }
         NSData *j = [NSJSONSerialization dataWithJSONObject:@{@"summary": _summary ?: @"", @"messages": a} options:0 error:nil];
         [j writeToFile:_state atomically:YES];      // atomically: 임시 파일에 쓴 뒤 교체
     }
@@ -95,7 +116,24 @@ static const NSInteger kKeepTurns = 4;      // 요약하지 않고 원문 유지
             [out addObject:[GeminiMessage role:@"user" text:[@"[이전 대화 요약]\n" stringByAppendingString:_summary]]];
             [out addObject:[GeminiMessage role:@"model" text:@"네, 이전 대화 내용을 기억하고 있어요."]];
         }
-        [out addObjectsFromArray:_messages];
+        // 첨부가 있는 사용자 메시지 중 가장 최근 N개만 실제 내용(이미지·소리 등)을 보낸다.
+        // 오래된 것은 '이름만 있는 글자'로 줄여, 긴 대화에서 요청이 계속 커지지 않게 한다. AI 는 필요하면 도구로 다시 읽는다.
+        NSInteger withAtts = 0;
+        for (GeminiMessage *m in _messages) if ([m.role isEqualToString:@"user"] && m.atts.count) withAtts++;
+        NSInteger seen = 0;
+        for (GeminiMessage *m in _messages) {
+            if (m.atts.count == 0 || ![m.role isEqualToString:@"user"]) { [out addObject:m]; continue; }
+            seen++;
+            if (withAtts - seen < [ChatStore keepAttTurns]) {
+                [out addObject:[GeminiMessage role:m.role parts:[Attachments messageParts:m.text atts:m.atts decoder:self.decoder]]];
+            } else {
+                NSMutableString *sb = [NSMutableString stringWithString:m.text ?: @""];
+                [sb appendString:@"\n[예전에 올린 파일:"];
+                for (NSDictionary *a in m.atts) [sb appendFormat:@" %@", [Attachments describe:a]];
+                [sb appendString:@" — 내용이 필요하면 read_uploaded_file 도구로 다시 읽을 수 있어요]"];
+                [out addObject:[GeminiMessage role:m.role text:sb]];
+            }
+        }
         return out;
     }
 }
