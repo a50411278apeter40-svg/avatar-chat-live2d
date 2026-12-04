@@ -46,7 +46,6 @@ public class ChatController {
     private final List<Tool> tools = new ArrayList<>();
     private final Speaker speaker;
     private GeminiClient client;
-    private volatile String apiKey;
     private Thread worker;
     private volatile boolean cancelled = false;
     private volatile boolean streamDone = true;
@@ -54,10 +53,10 @@ public class ChatController {
     private final StringBuilder bubbleText = new StringBuilder();
     private final java.util.ArrayDeque<StreamParser.Segment> pendingActions = new java.util.ArrayDeque<>();
 
-    public ChatController(Context ctx, Ui ui, Avatar avatar, String apiKey, String model,
+    public ChatController(Context ctx, Ui ui, Avatar avatar, String model,
                           BrowserTools.Host browserHost, SystemTools.Info sysInfo) throws Exception {
         this.ctx = ctx.getApplicationContext();
-        this.ui = ui; this.avatar = avatar; this.apiKey = apiKey; this.model = model;
+        this.ui = ui; this.avatar = avatar; this.model = model;
         this.systemPrompt = readAsset("system_prompt.txt");
         this.convs = new ConversationManager(new File(ctx.getFilesDir(), "history"));
         openCurrentStore();
@@ -157,8 +156,6 @@ public class ChatController {
     }
 
     public int toolCount() { return tools.size(); }
-    public boolean hasKey() { return apiKey != null && !apiKey.trim().isEmpty(); }
-    public void setApiKey(String k) { this.apiKey = k == null ? "" : k.trim(); }
     public int restoredCount() { return store.messages.size(); }
     public boolean hasSummary() { return !store.summary.isEmpty(); }
 
@@ -178,7 +175,6 @@ public class ChatController {
     public void ask(final String userText, final List<JSONObject> atts) {
         final boolean hasAtts = atts != null && !atts.isEmpty();
         if ((userText == null || userText.trim().isEmpty()) && !hasAtts) return;
-        if (!hasKey()) { ui.notice("먼저 Gemini API 키를 입력해 주세요."); return; }
         if (worker != null && worker.isAlive()) { ui.notice("아직 대답하는 중이에요."); return; }
         stopSpeaking();
         cancelled = false;
@@ -193,7 +189,7 @@ public class ChatController {
         avatar.setExpression("thinking", 0.5);
         final ChatStore turnStore = store;                 // 이 응답이 속한 대화(응답 중에는 전환이 막혀 있지만, 끝까지 같은 저장소에 쓴다)
         final String turnId = convs.currentId();
-        client = new GeminiClient(apiKey, model);
+        client = new GeminiClient(model);
         final StreamParser parser = new StreamParser();
         final StringBuilder full = new StringBuilder();
 
@@ -300,7 +296,7 @@ public class ChatController {
                 h.add(new GeminiClient.Message("user", prompt));
                 String sys = "너는 대화 요약기다. '기존 요약'과 '새 대화'를 합쳐 하나의 한국어 요약으로 갱신하라. "
                         + "반드시 보존: 사용자 이름/선호/약속/목표, 진행 중인 일, 중요한 결정. 버려도 됨: 인사, 잡담. 간결한 항목으로 최대 3000자. 요약문만 출력.";
-                String out = new GeminiClient(apiKey, model).stream(sys, h, null);
+                String out = new GeminiClient(model).stream(sys, h, null);
                 store.applySummary(out, cut);
             } catch (Exception ignore) { }
         } }, "summarizer").start();

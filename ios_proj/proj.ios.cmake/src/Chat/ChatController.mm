@@ -20,16 +20,15 @@ const int kChatMaxToolRounds = 40;
     id<MediaDecoder> _decoder;
     NSMutableArray<id<ChatTool>> *_tools;
     GeminiClient *_client;
-    NSString *_apiKey;
     BOOL _busy;
     volatile BOOL _cancelled;
     NSMutableString *_bubbleText;
     NSTimeInterval _speakEnd;          // 말풍선 읽기 속도 흉내(목소리 대신 글자 수로 표시 시간 계산)
 }
 
-- (instancetype)initWithUi:(id<ChatUi>)ui avatar:(Avatar *)avatar apiKey:(NSString *)key model:(NSString *)model {
+- (instancetype)initWithUi:(id<ChatUi>)ui avatar:(Avatar *)avatar model:(NSString *)model {
     if ((self = [super init])) {
-        _ui = ui; _avatar = avatar; _apiKey = key ?: @""; _model = model; _bubbleText = [NSMutableString string];
+        _ui = ui; _avatar = avatar; _model = model; _bubbleText = [NSMutableString string];
         NSString *path = [NSBundle.mainBundle pathForResource:@"system_prompt" ofType:@"txt"];
         _systemPrompt = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
         if (_systemPrompt.length == 0) _systemPrompt = @"당신은 사용자의 폰 화면에 서 있는 Live2D 아바타입니다. 항상 한국어로 짧게 말하세요.";
@@ -105,8 +104,6 @@ const int kChatMaxToolRounds = 40;
 
 - (NSInteger)toolCount { return _tools.count; }
 - (NSInteger)restoredCount { return _store.messages.count; }
-- (BOOL)hasKey { return [[_apiKey stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0; }
-- (void)setApiKey:(NSString *)key { _apiKey = [[key ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] copy]; }
 - (BOOL)isBusy { return _busy; }
 - (void)resetMemory { [_store clear]; }
 
@@ -153,7 +150,6 @@ const int kChatMaxToolRounds = 40;
 - (void)ask:(NSString *)userText atts:(NSArray<NSDictionary *> *)atts {
     BOOL hasAtts = atts.count > 0;
     if ([[userText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0 && !hasAtts) return;
-    if (![self hasKey]) { [_ui notice:@"먼저 Gemini API 키를 입력해 주세요."]; return; }
     if (_busy) { [_ui notice:@"아직 대답하는 중이에요."]; return; }
     _cancelled = NO; _busy = YES;
     [_bubbleText setString:@""]; _speakEnd = 0;
@@ -167,7 +163,7 @@ const int kChatMaxToolRounds = 40;
     [_convs touch:turnId count:turnStore.messages.count firstUser:shown];
     [_avatar setExpression:@"thinking" intensity:0.5];
 
-    GeminiClient *client = [[GeminiClient alloc] initWithKey:_apiKey model:_model];
+    GeminiClient *client = [[GeminiClient alloc] initWithModel:_model];
     _client = client;
     StreamParser *parser = [StreamParser new];
     NSMutableString *full = [NSMutableString string];
@@ -237,7 +233,7 @@ const int kChatMaxToolRounds = 40;
 
 - (void)maybeSummarizeAsync:(ChatStore *)store {
     if (![store needsSummary]) return;
-    NSString *key = _apiKey, *model = _model;
+    NSString *model = _model;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSInteger cut = [store summaryCut];
         if (cut <= 0) return;
@@ -245,7 +241,7 @@ const int kChatMaxToolRounds = 40;
         NSString *sys = @"너는 대화 요약기다. '기존 요약'과 '새 대화'를 합쳐 하나의 한국어 요약으로 갱신하라. "
                         "반드시 보존: 사용자 이름/선호/약속/목표, 진행 중인 일, 중요한 결정. 버려도 됨: 인사, 잡담. 간결한 항목으로 최대 3000자. 요약문만 출력.";
         NSString *err = nil;
-        NSString *out = [[[GeminiClient alloc] initWithKey:key model:model] streamPlain:sys history:@[[GeminiMessage role:@"user" text:prompt]] error:&err];
+        NSString *out = [[[GeminiClient alloc] initWithModel:model] streamPlain:sys history:@[[GeminiMessage role:@"user" text:prompt]] error:&err];
         if (out) [store applySummary:out upTo:cut];
     });
 }

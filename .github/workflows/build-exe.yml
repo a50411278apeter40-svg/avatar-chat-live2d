@@ -58,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-ChildItem models -Recurse -Filter *.model3.json)) { throw "models 에 model3.json 이 없습니다" }
-          python -c "import live2d, glfw, miniaudio, faster_whisper, edge_tts, langchain_google_genai, tkinter; print('imports ok')"
+          python -c "import live2d, glfw, miniaudio, faster_whisper, edge_tts, langchain_openai, tkinter; print('imports ok')"
 
       - name: PyInstaller 로 단일 exe 빌드
         shell: pwsh
@@ -90,4 +90,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "build-" + (Get-Date -Format "yyyyMMdd-HHmmss")
-          gh release create $tag "dist/AvatarChat.exe" --title "AvatarChat.exe ($tag)" --notes "단일 exe. Windows/Winlator. GEMINI_API_KEY 는 첫 실행 때 입력." --repo ${{ github.repository }}
+          gh release create $tag "dist/AvatarChat.exe" --title "AvatarChat.exe ($tag)" --notes "단일 exe. Windows/Winlator. API 키 입력 없음(AI 서버 내장)." --repo ${{ github.repository }}

@@ -11,7 +11,9 @@
 @property (nonatomic, strong) NSMutableData *lineBuf;
 @property (nonatomic, strong) NSMutableData *errBody;
 @property (nonatomic) NSInteger status;
-@property (nonatomic, strong) NSMutableArray *parts;       // 모델 응답 파트 원본
+@property (nonatomic, strong) NSMutableArray *parts;       // 모델 응답 파트 원본(글 파트 + functionCall 파트, 저장 형식)
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableArray *> *calls;   // tool_calls 조각 모음: index → [id, name, arguments]
+@property (nonatomic, copy) NSString *streamError;         // 스트림 도중 서버가 보낸 error
 @property (nonatomic, strong) NSMutableString *text;
 @property (nonatomic, copy) NSString *blocked;
 @property (nonatomic, copy) void (^onToken)(NSString *);
@@ -24,7 +26,7 @@
 - (instancetype)init {
     if ((self = [super init])) {
         _lineBuf = [NSMutableData data]; _errBody = [NSMutableData data];
-        _parts = [NSMutableArray array]; _text = [NSMutableString string];
+        _parts = [NSMutableArray array]; _text = [NSMutableString string]; _calls = [NSMutableDictionary dictionary];
         _done = dispatch_semaphore_create(0);
     }
     return self;
@@ -53,20 +55,41 @@
     if (json.length == 0 || [json isEqualToString:@"[DONE]"]) return;
     NSDictionary *o = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     if (![o isKindOfClass:NSDictionary.class]) return;
-    NSArray *cands = o[@"candidates"];
-    if (![cands isKindOfClass:NSArray.class] || cands.count == 0) {
-        NSDictionary *fb = o[@"promptFeedback"];
-        if ([fb isKindOfClass:NSDictionary.class] && fb[@"blockReason"]) _blocked = fb[@"blockReason"];
-        return;
+    if ([o[@"error"] isKindOfClass:NSDictionary.class] || [o[@"detail"] isKindOfClass:NSString.class]) { _streamError = json; return; }
+    NSArray *choices = o[@"choices"];
+    if (![choices isKindOfClass:NSArray.class] || choices.count == 0) return;
+    NSDictionary *delta = [choices[0] isKindOfClass:NSDictionary.class] ? choices[0][@"delta"] : nil;
+    if (![delta isKindOfClass:NSDictionary.class]) return;
+    id c = delta[@"content"];
+    if ([c isKindOfClass:NSString.class] && [(NSString *)c length] > 0) { [_text appendString:c]; if (_onToken) _onToken(c); }
+    NSArray *tcs = delta[@"tool_calls"];
+    if ([tcs isKindOfClass:NSArray.class]) {
+        NSUInteger pos = 0;
+        for (NSDictionary *tc in tcs) {
+            if (![tc isKindOfClass:NSDictionary.class]) { pos++; continue; }
+            NSNumber *idx = [tc[@"index"] isKindOfClass:NSNumber.class] ? tc[@"index"] : @(pos);
+            pos++;
+            NSMutableArray *slot = _calls[idx];
+            if (!slot) { slot = [@[@"", @"", @""] mutableCopy]; _calls[idx] = slot; }
+            if ([tc[@"id"] isKindOfClass:NSString.class] && [tc[@"id"] length]) slot[0] = tc[@"id"];
+            NSDictionary *fn = [tc[@"function"] isKindOfClass:NSDictionary.class] ? tc[@"function"] : nil;
+            if ([fn[@"name"] isKindOfClass:NSString.class]) slot[1] = [slot[1] stringByAppendingString:fn[@"name"]];
+            if ([fn[@"arguments"] isKindOfClass:NSString.class]) slot[2] = [slot[2] stringByAppendingString:fn[@"arguments"]];
+        }
     }
-    NSDictionary *content = cands[0][@"content"];
-    NSArray *ps = [content isKindOfClass:NSDictionary.class] ? content[@"parts"] : nil;
-    if (![ps isKindOfClass:NSArray.class]) return;
-    for (NSDictionary *part in ps) {
-        [_parts addObject:part];
-        BOOL thought = [part[@"thought"] boolValue];
-        NSString *t = part[@"text"];
-        if (t.length > 0 && !thought) { [_text appendString:t]; if (_onToken) _onToken(t); }
+}
+/// 스트림이 끝나면 모은 글과 호출을 저장 형식의 파트 배열로 만든다.
+- (void)finish {
+    if (_text.length) [_parts addObject:@{@"text": [_text copy]}];
+    int n = 0;
+    for (NSNumber *k in [_calls.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSArray *slot = _calls[k];
+        if ([slot[1] length] == 0) continue;
+        NSDictionary *args = @{};
+        NSData *ad = [[slot[2] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] dataUsingEncoding:NSUTF8StringEncoding];
+        if (ad.length) { id j = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil]; if ([j isKindOfClass:NSDictionary.class]) args = j; }
+        NSString *cid = [slot[0] length] ? slot[0] : [NSString stringWithFormat:@"call_%d_%@", ++n, slot[1]];
+        [_parts addObject:@{@"functionCall": @{@"name": slot[1], @"args": args, @"id": cid}}];
     }
 }
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)e {
@@ -76,14 +99,19 @@
 @end
 
 @implementation GeminiClient {
-    NSString *_key, *_model;
+    NSString *_model;
     NSURLSession *_session;
     SseTask *_current;
     volatile BOOL _cancelled;
 }
 
-- (instancetype)initWithKey:(NSString *)key model:(NSString *)model {
-    if ((self = [super init])) { _key = [key copy]; _model = [model copy]; _baseUrl = @"https://generativelanguage.googleapis.com"; }
+/// AI 서버(OpenAI 형식). 키는 내장(노출돼도 무관한 공용 키)이라 사용자가 입력하지 않는다.
+NSString *const kAIServerBaseUrl = @"https://peterpeter8585-ai-workflow.hf.space/v1";
+NSString *const kAIServerApiKey = @"1234";
+NSString *const kAIServerModel = @"google/gemma-4-E4B-it";
+
+- (instancetype)initWithModel:(NSString *)model {
+    if ((self = [super init])) { _model = model.length ? [model copy] : kAIServerModel; _baseUrl = kAIServerBaseUrl; _apiKey = kAIServerApiKey; }
     return self;
 }
 
@@ -92,40 +120,100 @@
 + (NSString *)friendlyErrorForCode:(NSInteger)code body:(NSData *)body {
     NSString *msg = @"";
     id j = body.length ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
-    if ([j isKindOfClass:NSDictionary.class] && [j[@"error"] isKindOfClass:NSDictionary.class]) msg = j[@"error"][@"message"] ?: @"";
+    if ([j isKindOfClass:NSDictionary.class]) {
+        if (j[@"detail"]) msg = [NSString stringWithFormat:@"%@", j[@"detail"]];
+        else if ([j[@"error"] isKindOfClass:NSDictionary.class]) msg = j[@"error"][@"message"] ?: @"";
+        else if ([j[@"message"] isKindOfClass:NSString.class]) msg = j[@"message"];
+    } else if (body.length) msg = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] ?: @"";
+    NSString *low = msg.lowercaseString;
     NSString *(^shorten)(NSString *) = ^NSString *(NSString *s) { return s.length > 120 ? [[s substringToIndex:120] stringByAppendingString:@"…"] : s; };
+    if ([low containsString:@"gpu duration"] || [low containsString:@"zerogpu"] || ([low containsString:@"quota"] && [low containsString:@"gpu"]))
+        return @"AI 서버의 무료 GPU 사용 한도에 걸렸어요. 서버 관리자가 한도를 풀거나 잠시 뒤에 다시 시도해야 해요.";
     switch (code) {
-        case 400: return [msg containsString:@"API key"] ? @"API 키가 올바르지 않아요. 키를 다시 확인해 주세요." : [@"요청이 잘못됐어요: " stringByAppendingString:shorten(msg)];
-        case 401: case 403: return @"API 키가 거부됐어요. 키가 맞는지, 사용 설정이 되어 있는지 확인해 주세요.";
-        case 404: return [@"모델을 찾을 수 없어요. 모델 이름을 확인해 주세요: " stringByAppendingString:shorten(msg)];
-        case 429: return @"요청이 너무 많거나 무료 한도를 넘었어요. 잠시 뒤에 다시 해 보세요.";
+        case 401: case 403: return @"AI 서버가 내장 키를 받아 주지 않아요(인증 오류).";
+        case 404: return [@"AI 서버에 요청한 모델이 없어요: " stringByAppendingString:shorten(msg)];
+        case 429: return @"AI 서버 요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요.";
+        case 400: return [@"요청이 잘못됐어요: " stringByAppendingString:shorten(msg)];
         default:
-            if (code >= 500) return [NSString stringWithFormat:@"Gemini 서버에 문제가 있어요(HTTP %ld%@). 잠시 뒤에 다시 해 보세요.", (long)code, msg.length ? [@": " stringByAppendingString:shorten(msg)] : @""];
+            if (code >= 500) return [NSString stringWithFormat:@"AI 서버가 오류를 냈어요(HTTP %ld%@). 잠시 뒤에 다시 시도해 주세요.", (long)code, msg.length ? [@": " stringByAppendingString:shorten(msg)] : @""];
             return [NSString stringWithFormat:@"오류 %ld: %@", (long)code, shorten(msg)];
     }
 }
 
-- (NSData *)buildBody:(NSString *)sys history:(NSArray<GeminiMessage *> *)history tools:(NSArray<id<ChatTool>> *)tools {
-    NSMutableArray *contents = [NSMutableArray array];
+/// 저장된 대화(파트 배열)를 OpenAI 메시지 배열로 바꾼다.
+/// model 글 → assistant.content, functionCall → assistant.tool_calls(id 가 없으면 만든다), user 의 functionResponse → role:tool(tool_call_id 로 짝),
+/// inlineData 이미지/오디오/영상 → image_url(data URI)/input_audio/video_url. 생각(thought) 파트는 보내지 않는다.
++ (NSArray *)openAiMessages:(NSString *)sys history:(NSArray<GeminiMessage *> *)history {
+    NSMutableArray *out = [NSMutableArray arrayWithObject:@{@"role": @"system", @"content": sys ?: @""}];
+    NSMutableArray<NSString *> *pending = [NSMutableArray array];      // 아직 결과를 받지 못한 호출 id(순서대로)
+    int seq = 0;
     for (GeminiMessage *m in history) {
         NSArray *parts = m.rawParts ?: @[@{@"text": m.text ?: @""}];
-        [contents addObject:@{@"role": m.role, @"parts": parts}];
+        BOOL isModel = [m.role isEqualToString:@"model"];
+        NSMutableString *text = [NSMutableString string];
+        NSMutableArray *content = [NSMutableArray array];
+        NSMutableArray *calls = [NSMutableArray array];
+        for (NSDictionary *p in parts) {
+            if ([p[@"thought"] boolValue] && !p[@"functionCall"]) continue;
+            if ([p[@"functionCall"] isKindOfClass:NSDictionary.class]) {
+                NSDictionary *fc = p[@"functionCall"];
+                NSString *cid = [fc[@"id"] isKindOfClass:NSString.class] && [fc[@"id"] length] ? fc[@"id"] : [NSString stringWithFormat:@"call_%d_%@", ++seq, fc[@"name"] ?: @""];
+                [pending addObject:cid];
+                NSDictionary *args = [fc[@"args"] isKindOfClass:NSDictionary.class] ? fc[@"args"] : @{};
+                NSData *aj = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
+                [calls addObject:@{@"id": cid, @"type": @"function", @"function": @{@"name": fc[@"name"] ?: @"", @"arguments": aj ? ([[NSString alloc] initWithData:aj encoding:NSUTF8StringEncoding] ?: @"{}") : @"{}"}}];
+            } else if ([p[@"functionResponse"] isKindOfClass:NSDictionary.class]) {
+                NSDictionary *fr = p[@"functionResponse"];
+                NSString *cid = [fr[@"id"] isKindOfClass:NSString.class] && [fr[@"id"] length] ? fr[@"id"] : (pending.count ? pending.firstObject : @"call_x");
+                if ([pending containsObject:cid]) [pending removeObject:cid];
+                NSDictionary *resp = [fr[@"response"] isKindOfClass:NSDictionary.class] ? fr[@"response"] : @{};
+                NSString *r = resp[@"result"] ?: resp[@"error"];
+                if (!r) { NSData *d = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil]; r = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @""; }
+                [out addObject:@{@"role": @"tool", @"tool_call_id": cid, @"content": r}];
+            } else if ([p[@"inlineData"] isKindOfClass:NSDictionary.class]) {
+                NSDictionary *d = p[@"inlineData"];
+                NSString *mime = d[@"mimeType"] ?: @"application/octet-stream", *data = d[@"data"] ?: @"";
+                if ([mime hasPrefix:@"image/"]) [content addObject:@{@"type": @"image_url", @"image_url": @{@"url": [NSString stringWithFormat:@"data:%@;base64,%@", mime, data]}}];
+                else if ([mime hasPrefix:@"audio/"]) {
+                    NSString *fmt = [mime substringFromIndex:6];
+                    if ([fmt isEqualToString:@"mpeg"]) fmt = @"mp3"; else if ([fmt isEqualToString:@"x-wav"]) fmt = @"wav";
+                    [content addObject:@{@"type": @"input_audio", @"input_audio": @{@"data": data, @"format": fmt}}];
+                } else if ([mime hasPrefix:@"video/"]) [content addObject:@{@"type": @"video_url", @"video_url": @{@"url": [NSString stringWithFormat:@"data:%@;base64,%@", mime, data]}}];
+                else [text appendFormat:@"[첨부: %@]", mime];
+            } else if ([p[@"text"] isKindOfClass:NSString.class]) {
+                if (isModel) [text appendString:p[@"text"]]; else [content addObject:@{@"type": @"text", @"text": p[@"text"]}];
+            }
+        }
+        if (isModel) {
+            if (text.length == 0 && calls.count == 0) continue;
+            NSMutableDictionary *a = [@{@"role": @"assistant", @"content": text.length ? [text copy] : (id)NSNull.null} mutableCopy];
+            if (calls.count) a[@"tool_calls"] = calls;
+            [out addObject:a];
+        } else if (content.count) {
+            BOOL onlyText = YES;
+            for (NSDictionary *c in content) if (![c[@"type"] isEqualToString:@"text"]) { onlyText = NO; break; }
+            if (onlyText) { NSMutableArray *ts = [NSMutableArray array]; for (NSDictionary *c in content) [ts addObject:c[@"text"]]; [out addObject:@{@"role": @"user", @"content": [ts componentsJoinedByString:@"\n"]}]; }
+            else [out addObject:@{@"role": @"user", @"content": content}];
+        }
     }
+    return out;
+}
+
+- (NSData *)buildBody:(NSString *)sys history:(NSArray<GeminiMessage *> *)history tools:(NSArray<id<ChatTool>> *)tools {
     NSMutableDictionary *body = [@{
-        @"systemInstruction": @{@"parts": @[@{@"text": sys}]},
-        @"contents": contents,
-        // 대화용 아바타라 깊은 추론이 필요 없다. 생각 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
-        @"generationConfig": @{@"temperature": @0.9, @"thinkingConfig": @{@"thinkingLevel": @"minimal"}},
+        @"model": _model, @"stream": @YES, @"temperature": @0.9,
+        // 대화용 아바타라 깊은 추론이 필요 없다. 생각 단계를 최소로(서버가 지원하지 않으면 무시된다).
+        @"reasoning_effort": @"minimal",
+        @"messages": [GeminiClient openAiMessages:sys history:history],
     } mutableCopy];
     if (tools.count) {
-        NSMutableArray *decls = [NSMutableArray array];
+        NSMutableArray *arr = [NSMutableArray array];
         for (id<ChatTool> t in tools) {
-            NSMutableDictionary *d = [@{@"name": t.name, @"description": t.toolDescription} mutableCopy];
             NSDictionary *p = t.parameters;
-            if ([p[@"properties"] count] > 0) d[@"parameters"] = p;
-            [decls addObject:d];
+            NSDictionary *params = [p[@"properties"] count] > 0 ? p : @{@"type": @"object", @"properties": @{}};
+            [arr addObject:@{@"type": @"function", @"function": @{@"name": t.name, @"description": t.toolDescription, @"parameters": params}}];
         }
-        body[@"tools"] = @[@{@"functionDeclarations": decls}];
+        body[@"tools"] = arr;
     }
     return [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 }
@@ -153,18 +241,21 @@
 // 한 번의 스트리밍 호출. 성공하면 task 를 채워 돌려준다.
 - (SseTask *)streamOnce:(NSString *)sys history:(NSArray *)history tools:(NSArray *)tools onToken:(void (^)(NSString *))onToken error:(NSString **)error {
     _cancelled = NO;
-    NSString *url = [NSString stringWithFormat:@"%@/v1beta/models/%@:streamGenerateContent?alt=sse", _baseUrl, _model];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    NSString *base = _baseUrl;
+    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[base stringByAppendingString:@"/chat/completions"]]];
     req.HTTPMethod = @"POST";
-    req.timeoutInterval = 90;
+    req.timeoutInterval = 300;                                       // 서버가 GPU 를 깨우는 동안 첫 응답이 늦을 수 있다
     [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    [req setValue:_key forHTTPHeaderField:@"x-goog-api-key"];       // 키는 URL 이 아니라 헤더로 보낸다(로그 유출 방지)
+    [req setValue:[@"Bearer " stringByAppendingString:_apiKey] forHTTPHeaderField:@"Authorization"];
+    [req setValue:@"text/event-stream" forHTTPHeaderField:@"Accept"];
     req.HTTPBody = [self buildBody:sys history:history tools:tools];
 
     SseTask *st = [SseTask new];
     st.onToken = onToken;
     NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    cfg.timeoutIntervalForRequest = 90;
+    cfg.timeoutIntervalForRequest = 300;
+    cfg.timeoutIntervalForResource = 900;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:st delegateQueue:nil];
     st.task = [session dataTaskWithRequest:req];
     _current = st; _session = session;
@@ -176,13 +267,15 @@
     if (_cancelled) return st;
     if (st.netError) {
         NSInteger c = st.netError.code;
-        if (c == NSURLErrorNotConnectedToInternet || c == NSURLErrorTimedOut || c == NSURLErrorCannotFindHost || c == NSURLErrorCannotConnectToHost || c == NSURLErrorNetworkConnectionLost)
-            *error = @"인터넷에 연결할 수 없어요. 네트워크를 확인해 주세요.";
+        if (c == NSURLErrorTimedOut) *error = @"AI 서버 응답이 너무 오래 걸려요. 서버가 깨어나는 중일 수 있으니 잠시 뒤에 다시 말해 주세요.";
+        else if (c == NSURLErrorNotConnectedToInternet || c == NSURLErrorCannotFindHost || c == NSURLErrorCannotConnectToHost || c == NSURLErrorNetworkConnectionLost)
+            *error = @"AI 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.";
         else *error = [@"네트워크 오류: " stringByAppendingString:st.netError.localizedDescription];
         return nil;
     }
     if (st.status != 200) { *error = [GeminiClient friendlyErrorForCode:st.status body:st.errBody]; return nil; }
-    if (st.blocked) { *error = [NSString stringWithFormat:@"안전 정책 때문에 답할 수 없는 요청이에요. (%@)", st.blocked]; return nil; }
+    if (st.streamError) { *error = [GeminiClient friendlyErrorForCode:500 body:[st.streamError dataUsingEncoding:NSUTF8StringEncoding]]; return nil; }
+    [st finish];
     return st;
 }
 
@@ -194,7 +287,7 @@
         SseTask *st = [self streamOnce:sys history:history tools:tools onToken:onToken error:&err];
         if (st) return st;
         last = err;
-        BOOL transient = [err containsString:@"(HTTP 500"] || [err containsString:@"(HTTP 502"] || [err containsString:@"(HTTP 503"] || [err containsString:@"(HTTP 504"];
+        BOOL transient = [err containsString:@"(HTTP 502"] || [err containsString:@"(HTTP 503"] || [err containsString:@"(HTTP 504"];
         if (!transient || _cancelled || attempt == 2) break;
         [NSThread sleepForTimeInterval:1.5 * (attempt + 1)];
     }
@@ -217,7 +310,7 @@ const int kReactRepeatLimit = 3;
         SseTask *st = [self streamTurn:sys history:history tools:tools onToken:onToken error:&err];
         if (!st) { if (_cancelled) { *result = all; return YES; } *error = err; *result = all; return NO; }
         [all appendString:st.text];
-        NSArray *modelParts = [GeminiClient mergeTextParts:st.parts];
+        NSArray *modelParts = st.parts;                      // 글 파트 + functionCall 파트(이미 합쳐짐)
         NSMutableArray<NSDictionary *> *calls = [NSMutableArray array];
         for (NSDictionary *p in modelParts) if ([p[@"functionCall"] isKindOfClass:NSDictionary.class]) [calls addObject:p[@"functionCall"]];
         if (calls.count == 0) { *result = all; return YES; }

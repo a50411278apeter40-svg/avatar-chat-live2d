@@ -1,6 +1,6 @@
-"""LangChain + Gemini 3.5 스트리밍 에이전트.
+"""LangChain + OpenAI 형식 서버 스트리밍 에이전트.
 
-- ChatGoogleGenerativeAI(model='gemma-4-26b-a4b-it') + bind_tools(아바타 도구)
+- ChatOpenAI(base_url=OpenAI 형식 서버, model='google/gemma-4-E4B-it') + bind_tools(아바타 도구)
 - 토큰을 받는 즉시 StreamParser 로 넘겨 '문장 + 동작'을 콜백으로 내보낸다.
 - 도구 호출이 나오면 실행하고 결과를 모델에 돌려준 뒤 이어서 스트리밍한다(최대 N회).
 """
@@ -11,24 +11,25 @@ from typing import Callable, List, Optional
 
 from langchain_core.messages import (AIMessage, AIMessageChunk, BaseMessage,
                                      HumanMessage, SystemMessage, ToolMessage)
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 
 from avatar_tools import ModelCatalog, build_avatar_tools
 from attachments import message_content, save_upload, make_thumbnail
 from chat_history import ChatHistory, SUMMARY_SYSTEM
 from conversations import ConversationStore
+from llm_config import API_KEY, BASE_URL, MAX_RETRIES, MODEL, TIMEOUT
 from extra_tools import build_extra_tools, SCREEN, work_dir
 from more_tools import build_more_tools
 from prompts import build_system_prompt
 from stream_parser import Segment, StreamParser, strip_tags
 
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemma-4-26b-a4b-it")
+DEFAULT_MODEL = MODEL
 MAX_TOOL_ROUNDS = 40   # ReAct: 생각 -> 도구 -> 관찰을 이 횟수까지 이어 간다(화면 조작·조사·코딩은 수십 단계가 필요하다)
 REPEAT_LIMIT = 3       # 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지)
 
 
 def _text_of(chunk: AIMessageChunk) -> str:
-    """Gemini 청크의 content(문자열 또는 파트 리스트)에서 텍스트만 뽑는다. thinking 파트는 제외."""
+    """청크의 content(문자열 또는 파트 리스트)에서 텍스트만 뽑는다."""
     c = chunk.content
     if isinstance(c, str):
         return c
@@ -91,7 +92,7 @@ def summarize_result(name: str, content) -> str:
 
 
 class AvatarAgent:
-    def __init__(self, api_key: str, catalog: ModelCatalog, model: str = DEFAULT_MODEL,
+    def __init__(self, catalog: ModelCatalog, model: str = DEFAULT_MODEL,
                  temperature: float = 0.9, history_dir=None):
         self.catalog = catalog
         self._sum_thread: Optional[threading.Thread] = None
@@ -110,15 +111,21 @@ class AvatarAgent:
         self._tools = avatar_tools + extra + more
         self._tool_map = {t.name: t for t in self._tools}
         # 대화용 아바타라 깊은 추론이 필요 없다. '생각' 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
-        llm = ChatGoogleGenerativeAI(
-            model=model, google_api_key=api_key, temperature=temperature,
-            max_retries=2, streaming=True, thinking_level="minimal",
-        )
+        llm = self._make_llm(model, temperature, streaming=True)
         self.llm = llm.bind_tools(self._tools)
         # 요약 전용 모델(도구 없음, 낮은 온도)
-        self._sum_llm = ChatGoogleGenerativeAI(model=model, google_api_key=api_key, temperature=0.2, max_retries=2, thinking_level="minimal")
+        self._sum_llm = self._make_llm(model, 0.2, streaming=False)
         self.system = SystemMessage(content=build_system_prompt(catalog.name, catalog.describe()))
         self.screen = SCREEN
+
+    @staticmethod
+    def _make_llm(model: str, temperature: float, streaming: bool) -> ChatOpenAI:
+        # OpenAI API 형식 서버. 키는 내장값이라 입력받지 않는다. thinking 은 최소로(서버가 지원하지 않으면 무시된다).
+        return ChatOpenAI(
+            model=model, base_url=BASE_URL, api_key=API_KEY, temperature=temperature,
+            max_retries=MAX_RETRIES, timeout=TIMEOUT, streaming=streaming,
+            reasoning_effort="minimal",
+        )
 
     # 도구가 호출되면 같은 큐(다음 문장 시작 시점)에 합류시킨다
     def _on_tool_dispatch(self, cmd: dict):

@@ -6,8 +6,6 @@
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-static NSString *const kKeyDefaults = @"gemini_api_key";
-static NSString *const kModel = @"gemma-4-26b-a4b-it";
 
 @interface ChatOverlay () <UITextFieldDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @end
@@ -36,14 +34,12 @@ static NSString *const kModel = @"gemma-4-26b-a4b-it";
         NSData *md = mp ? [NSData dataWithContentsOfFile:mp] : nil;
         if (md) {
             _avatar = [[Avatar alloc] initWithMotionData:md sink:sink];
-            NSString *key = [NSUserDefaults.standardUserDefaults stringForKey:kKeyDefaults] ?: @"";
-            _ctl = [[ChatController alloc] initWithUi:self avatar:_avatar apiKey:key model:kModel];
+            _ctl = [[ChatController alloc] initWithUi:self avatar:_avatar model:kAIServerModel];
             _ctl.mediaDecoder = [IosMedia new];          // 영상 프레임·소리, PDF 페이지
         }
         _pending = [NSMutableArray array];
         [self buildUi];
         if (!_ctl) [self notice:@"동작 데이터(motion_data.json)를 찾지 못했어요."];
-        else if (![_ctl hasKey]) [self notice:@"오른쪽 위 톱니바퀴(⚙︎)에서 Gemini API 키를 입력해 주세요."];
         else [self notice:[NSString stringWithFormat:@"준비됐어요. 도구 %ld개, 이전 대화 %ld개 복원", (long)_ctl.toolCount, (long)_ctl.restoredCount]];
     }
     return self;
@@ -99,7 +95,7 @@ static NSString *const kModel = @"gemma-4-26b-a4b-it";
     [_send addTarget:self action:@selector(onSend) forControlEvents:UIControlEventTouchUpInside];
     [_bar addSubview:_send];
 
-    // 설정(API 키, 기억 지우기)
+    // 설정(기억 지우기)
     _gearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     [_gearBtn setTitle:@"⚙︎" forState:UIControlStateNormal];
     _gearBtn.titleLabel.font = [UIFont systemFontOfSize:26];
@@ -414,15 +410,7 @@ static NSString *KindIcon(NSString *kind, NSString *name) {
 }
 
 - (void)onSettings {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"설정" message:@"Gemini API 키는 이 폰에만 저장돼요." preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Gemini API 키"; tf.secureTextEntry = YES;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo; tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    }];
-    [a addAction:[UIAlertAction actionWithTitle:@"키 저장" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *k = [a.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (k.length) { [NSUserDefaults.standardUserDefaults setObject:k forKey:kKeyDefaults]; [self->_ctl setApiKey:k]; [self notice:@"API 키를 저장했어요."]; }
-    }]];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"설정" message:nil preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"지금 대화 기억 지우기" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { [self->_ctl resetMemory]; [self notice:@"지금 대화의 기억을 지웠어요."]; }]];
     [a addAction:[UIAlertAction actionWithTitle:@"닫기" style:UIAlertActionStyleCancel handler:nil]];
     [[self topVC] presentViewController:a animated:YES completion:nil];

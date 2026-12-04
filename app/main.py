@@ -1,7 +1,7 @@
-"""Avatar Chat - 파이썬 데스크톱 앱 (Live2D + LangChain + Gemini 3.5 + 무료 STT/TTS).
+"""Avatar Chat - 파이썬 데스크톱 앱 (Live2D + LangChain + OpenAI 형식 AI 서버 + 무료 STT/TTS).
 
 실행:  python main.py        (exe 로 빌드해도 동일)
-키:    GEMINI_API_KEY 환경변수, 또는 exe/스크립트 옆의 .env / config.json, 또는 첫 실행 시 입력창.
+키:    입력하지 않는다. AI 서버 주소·키·모델은 llm_config.py 에 내장돼 있다.
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def is_wine() -> bool:
 
 # ------------------------------------------------------------------ 설정
 DEFAULT_CFG = {
-    "gemini_api_key": "", "model": "gemma-4-26b-a4b-it", "voice": "ko-KR-SunHiNeural",
+    "model": "google/gemma-4-E4B-it", "voice": "ko-KR-SunHiNeural",
     "stt_model": "auto",            # auto | small | base
     "mic_on_start": False, "overlay_mode": "auto", "width": 300, "height": 420,
     "latency_ms": 60, "tts_rate": "+0%", "persona": "",
@@ -71,23 +71,12 @@ def load_cfg() -> dict:
                 cfg.update(json.loads(p.read_text(encoding="utf-8")))
             except Exception:
                 pass
-    # 예전 기본 모델이 설정 파일에 남아 있으면 새 기본 모델로 옮긴다(사용자가 직접 고른 다른 모델은 건드리지 않는다).
-    if str(cfg.get("model", "")).strip() in ("gemini-3.5-flash", "gemini-3.8-flash", "gemma-4-31b-it", ""):
+    # 예전 Gemini API 모델명이 설정 파일에 남아 있으면 새 기본 모델로 옮긴다(OpenAI 형식 서버는 그 이름을 모른다).
+    m = str(cfg.get("model", "")).strip()
+    if not m or m.startswith(("gemini", "gemma-")) or m in ("gemma-4-31b-it", "gemma-4-26b-a4b-it"):
         cfg["model"] = DEFAULT_CFG["model"]
-    env = USR / ".env"
-    if env.exists():
-        for line in env.read_text(encoding="utf-8").splitlines():
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if key:
-        cfg["gemini_api_key"] = key
+    cfg.pop("gemini_api_key", None)           # 예전 키는 쓰지 않는다
     return cfg
-
-
-def save_key(key: str):
-    (USR / ".env").write_text(f"GEMINI_API_KEY={key}\n", encoding="utf-8")
 
 
 
@@ -166,16 +155,6 @@ class App:
         self.stt = None
         self._closing = False
 
-        key = self.cfg["gemini_api_key"]
-        if not key:
-            key = simpledialog.askstring("Gemini API 키", "Gemini API 키를 입력하세요 (aistudio.google.com 에서 무료 발급):",
-                                         parent=self.root)
-            if not key:
-                messagebox.showerror("Avatar Chat", "API 키가 없어 종료합니다.")
-                sys.exit(1)
-            save_key(key.strip())
-            self.cfg["gemini_api_key"] = key.strip()
-
         from overlay import Overlay, find_model_json
         mj = find_model_json(RES / "models") or find_model_json(USR / "models")
         if not mj:
@@ -251,7 +230,7 @@ class App:
 
         step("5.AI 에이전트(LangChain/도구 로드)")
         from agent import AvatarAgent
-        self.agent = AvatarAgent(self.cfg["gemini_api_key"], self.catalog, model=self.cfg["model"])
+        self.agent = AvatarAgent(self.catalog, model=self.cfg["model"])
         # 스크린샷에 아바타/말풍선/입력창이 찍히지 않도록: 작업 스레드 -> UI 스레드로 숨김/복원 요청
         self._ui_calls: "queue.Queue" = queue.Queue()
         from extra_tools import SCREEN
@@ -514,7 +493,8 @@ class App:
                 self.agent.stream_reply(text, on_segment=lambda s: seg_q.put(s), attachments=atts,
                                          on_thought=lambda k, t: self.events.put(("thought", k, t)))
             except Exception as e:
-                self.events.put(("error", f"{type(e).__name__}: {str(e)[:120]}"))
+                from llm_config import explain_error
+                self.events.put(("error", explain_error(e)))
             seg_q.put(None)
             th.join()
             self.events.put(("turn_done",))

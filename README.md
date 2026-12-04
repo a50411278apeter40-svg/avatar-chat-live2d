@@ -2,7 +2,7 @@
 
 화면 구석에 작게 뜨는 Live2D 아바타 음성 챗봇. 웹페이지 없음, 순수 파이썬 데스크톱 앱.
 
-- LLM: Gemini 3.5 (`gemini-3.5-flash`) + LangChain, 스트리밍 응답
+- LLM: OpenAI API 형식 서버(`google/gemma-4-E4B-it`, 키 내장·입력 없음) + LangChain(`ChatOpenAI`), 스트리밍 응답
 - 아바타: live2d-py (Cubism SDK) + 제공해주신 `models/真寻2_GG` (.moc3), 자연스러운 모션 엔진(호흡/시선/깜빡임/표정/제스처)
 - AI 도구: `avatar_expression`, `avatar_gesture`, `avatar_model_motion` + 인라인 태그 `[expr:happy][gest:nod]`
   (태그가 붙은 문장의 음성이 시작되는 순간 동작 실행 → 말과 동작 일치. 규칙은 `app/prompts.py`)
@@ -13,7 +13,7 @@
 ## 실행 (소스)
 ```
 pip install -r requirements.txt
-set GEMINI_API_KEY=발급받은키      (또는 .env 파일에 GEMINI_API_KEY=키, 없으면 첫 실행 때 입력창)
+API 키는 입력하지 않습니다(AI 서버 주소·키·모델은 app/llm_config.py 에 내장).
 python app/main.py
 ```
 조작: 아바타 드래그=이동, 휠=크기, 머리 클릭=쓰다듬기, 🎤=음성 인식 켜기/끄기, ✕ 또는 ESC=종료.

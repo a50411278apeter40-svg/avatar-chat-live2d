@@ -239,7 +239,7 @@ public class MainActivity extends Activity {
                     thoughtView.add(kind, text);
                 }
                 public void endThoughts(long afterMs) { scheduleHideThought(afterMs); }
-            }, avatar, prefs.getString("api_key", ""), "gemma-4-26b-a4b-it", browserHost(), systemInfo());
+            }, avatar, com.live2d.demo.chat.GeminiClient.DEFAULT_MODEL, browserHost(), systemInfo());
         } catch (Throwable e) {
             Toast.makeText(this, "채팅을 시작하지 못했어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
             JniBridgeJava.DIAG.add("채팅 초기화 실패: " + e);
@@ -248,10 +248,9 @@ public class MainActivity extends Activity {
         setupVoice();
         micBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { toggleMic(); } });
         micBtn.setOnLongClickListener(new View.OnLongClickListener() { public boolean onLongClick(View v) { switchVoiceLang(); return true; } });
-        if (!chat.hasKey()) uiHandler.postDelayed(new Runnable() { public void run() { askApiKey(); } }, 600);
-        else if (chat.restoredCount() > 0 || chat.hasSummary()) showBubbleText("다시 만나서 반가워요! 지난 대화를 기억하고 있어요.", false);
+        if (chat.restoredCount() > 0 || chat.hasSummary()) showBubbleText("다시 만나서 반가워요! 지난 대화를 기억하고 있어요.", false);
         else showBubbleText("안녕하세요! 말을 걸어 주세요.", false);
-        if (chat.hasKey()) scheduleHideBubble(4000);
+        scheduleHideBubble(4000);
         // 폰의 모든 파일 접근: 처음 한 번만 안내(메뉴에서 언제든 다시 열 수 있다)
         uiHandler.postDelayed(new Runnable() { public void run() { StorageAccess.askOnce(MainActivity.this, prefs); } }, 1800);
     }
@@ -302,29 +301,6 @@ public class MainActivity extends Activity {
         if (hideBubbleTask != null) uiHandler.removeCallbacks(hideBubbleTask);
         hideBubbleTask = new Runnable() { public void run() { bubble.setVisibility(View.GONE); } };
         uiHandler.postDelayed(hideBubbleTask, ms);
-    }
-
-    private void askApiKey() {
-        final EditText e = new EditText(this);
-        e.setHint("AIza..."); e.setSingleLine(true);
-        e.setText(prefs.getString("api_key", ""));
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Gemini API 키")
-                .setMessage("aistudio.google.com/apikey 에서 무료로 발급받은 키를 붙여 넣어 주세요. 이 폰에만 저장돼요.")
-                .setView(e)
-                .setCancelable(chat != null && chat.hasKey())
-                .setPositiveButton("저장", new android.content.DialogInterface.OnClickListener() {
-                    public void onClick(android.content.DialogInterface d, int w) {
-                        String k = e.getText().toString().trim();
-                        if (k.isEmpty()) return;
-                        prefs.edit().putString("api_key", k).apply();
-                        chat.setApiKey(k);
-                        showBubbleText("키를 저장했어요. 말을 걸어 보세요!", false);
-                        scheduleHideBubble(3500);
-                    }
-                })
-                .setNegativeButton("취소", null)
-                .show();
     }
 
     // ---------------------------------------------------------------- 파일 첨부 / 대화 목록
@@ -419,13 +395,12 @@ public class MainActivity extends Activity {
     }
 
     private void showMenu() {
-        final String[] items = {"API 키 바꾸기", "대화 기억 초기화", "말 멈추기", "폰의 모든 파일 접근 " + (StorageAccess.hasAllFiles(this) ? "(허용됨)" : "(허용 필요)")};
+        final String[] items = {"대화 기억 초기화", "말 멈추기", "폰의 모든 파일 접근 " + (StorageAccess.hasAllFiles(this) ? "(허용됨)" : "(허용 필요)")};
         new android.app.AlertDialog.Builder(this).setItems(items, new android.content.DialogInterface.OnClickListener() {
             public void onClick(android.content.DialogInterface d, int which) {
-                if (which == 0) askApiKey();
-                else if (which == 1 && chat != null) { chat.resetMemory(); Toast.makeText(MainActivity.this, "대화 기억을 초기화했어요.", Toast.LENGTH_SHORT).show(); }
-                else if (which == 2 && chat != null) chat.stopSpeaking();
-                else if (which == 3) StorageAccess.explainAndOpen(MainActivity.this);
+                if (which == 0 && chat != null) { chat.resetMemory(); Toast.makeText(MainActivity.this, "대화 기억을 초기화했어요.", Toast.LENGTH_SHORT).show(); }
+                else if (which == 1 && chat != null) chat.stopSpeaking();
+                else if (which == 2) StorageAccess.explainAndOpen(MainActivity.this);
             }
         }).show();
     }

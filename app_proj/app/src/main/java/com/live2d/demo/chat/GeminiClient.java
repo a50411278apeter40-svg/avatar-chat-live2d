@@ -14,7 +14,12 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-/** Gemini REST 스트리밍(SSE) 클라이언트. 외부 라이브러리 없이 HttpURLConnection 만 사용한다. */
+/**
+ * AI 서버 클라이언트: OpenAI API 형식(/v1/chat/completions, SSE 스트리밍, tool_calls)으로만 요청한다.
+ * 외부 라이브러리 없이 HttpURLConnection 만 사용한다. 키는 내장(공용 키)이라 사용자가 입력하지 않는다.
+ * 클래스 이름은 호출부를 건드리지 않으려고 그대로 두었다. 대화 기록은 예전 저장 형식(파트 배열)을 유지하고,
+ * 서버로 보낼 때만 OpenAI 메시지로 바꾸며, 응답은 같은 파트 형식으로 되돌려 저장한다(기존 대화 파일이 그대로 열린다).
+ */
 public class GeminiClient {
     public interface Listener {
         void onToken(String text);          // 응답 조각이 올 때마다 (백그라운드 스레드)
@@ -23,7 +28,7 @@ public class GeminiClient {
     public static class Message {
         public final String role;           // "user" | "model"
         public final String text;
-        /** 있으면 text 대신 이 파트 배열을 그대로 보낸다(함수 호출/응답, thoughtSignature 등 원본 보존). */
+        /** 있으면 text 대신 이 파트 배열을 그대로 쓴다(함수 호출/응답, 첨부 등 원본 보존). */
         public final JSONArray rawParts;
         /** 이 메시지에 올린 파일의 메타(이름·경로·종류·크기). 모델에 보낼 때 ChatStore 가 파트로 바꾼다. */
         public final java.util.List<JSONObject> atts = new java.util.ArrayList<>();
@@ -39,16 +44,18 @@ public class GeminiClient {
         Turn(String text, JSONArray parts) { this.text = text; this.modelParts = parts; }
     }
 
-    private final String apiKey;
+    /** AI 서버(OpenAI 형식). 테스트에서 모의 서버로 바꿀 수 있게 열어 둔다. */
+    public static String baseUrl = "https://peterpeter8585-ai-workflow.hf.space/v1";
+    /** 내장 키(노출돼도 무관한 공용 키). */
+    public static String apiKey = "1234";
+    /** 내장 모델. */
+    public static final String DEFAULT_MODEL = "google/gemma-4-E4B-it";
     private final String model;
-    /** 테스트에서 모의 서버로 바꿀 수 있게 열어 둔다. 기본값은 실제 Gemini 주소. */
-    public static String baseUrl = "https://generativelanguage.googleapis.com";
     private volatile HttpURLConnection current;
     private volatile boolean cancelled;
 
-    public GeminiClient(String apiKey, String model) {
-        this.apiKey = apiKey;
-        this.model = model;
+    public GeminiClient(String model) {
+        this.model = (model == null || model.isEmpty()) ? DEFAULT_MODEL : model;
     }
 
     public void cancel() {
@@ -57,89 +64,164 @@ public class GeminiClient {
         if (c != null) c.disconnect();
     }
 
-    /** 요청 본문 생성 (테스트 가능하도록 분리). */
     /** 테스트용: 도구 선언이 들어간 실제 요청 본문. */
-    public static String buildBodyForTest(String sys, List<Message> h, List<Tool> tools) throws JSONException { return buildBody(sys, h, 0.9, tools); }
+    public static String buildBodyForTest(String sys, List<Message> h, List<Tool> tools) throws JSONException { return buildBody("google/gemma-4-E4B-it", sys, h, 0.9, tools, true); }
 
-    static String buildBody(String systemPrompt, List<Message> history, double temperature) throws JSONException {
-        return buildBody(systemPrompt, history, temperature, null);
-    }
-
-    static String buildBody(String systemPrompt, List<Message> history, double temperature, List<Tool> tools) throws JSONException {
+    static String buildBody(String model, String systemPrompt, List<Message> history, double temperature, List<Tool> tools, boolean stream) throws JSONException {
         JSONObject body = new JSONObject();
-        body.put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", systemPrompt))));
-        JSONArray contents = new JSONArray();
-        for (Message m : history) {
-            JSONArray parts = m.rawParts != null ? m.rawParts : new JSONArray().put(new JSONObject().put("text", m.text));
-            contents.put(new JSONObject().put("role", m.role).put("parts", parts));
-        }
-        body.put("contents", contents);
-        // 대화용 아바타라 깊은 추론이 필요 없다. Gemma 4/Gemini 의 '생각' 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
-        body.put("generationConfig", new JSONObject().put("temperature", temperature)
-                .put("thinkingConfig", new JSONObject().put("thinkingLevel", "minimal")));
+        body.put("model", model);
+        body.put("stream", stream);
+        body.put("temperature", temperature);
+        // 대화용 아바타라 깊은 추론이 필요 없다. '생각' 단계를 최소로(서버가 지원하지 않으면 무시된다).
+        body.put("reasoning_effort", "minimal");
+        body.put("messages", toOpenAiMessages(systemPrompt, history));
         if (tools != null && !tools.isEmpty()) {
-            JSONArray decls = new JSONArray();
+            JSONArray arr = new JSONArray();
             for (Tool t : tools) {
-                JSONObject d = new JSONObject().put("name", t.name()).put("description", t.description());
+                JSONObject fn = new JSONObject().put("name", t.name()).put("description", t.description());
                 JSONObject p = t.parameters();
-                if (p != null && p.optJSONObject("properties") != null && p.optJSONObject("properties").length() > 0) d.put("parameters", p);
-                decls.put(d);
+                if (p != null && p.optJSONObject("properties") != null && p.optJSONObject("properties").length() > 0) fn.put("parameters", p);
+                else fn.put("parameters", new JSONObject().put("type", "object").put("properties", new JSONObject()));
+                arr.put(new JSONObject().put("type", "function").put("function", fn));
             }
-            body.put("tools", new JSONArray().put(new JSONObject().put("functionDeclarations", decls)));
+            body.put("tools", arr);
         }
         return body.toString();
     }
 
-    /** SSE 한 줄("data: {...}")에서 텍스트 조각을 꺼낸다. 없으면 null. (테스트 가능하도록 분리) */
+    /**
+     * 저장된 대화(파트 배열)를 OpenAI 메시지 배열로 바꾼다.
+     * - model 의 text → assistant.content, functionCall → assistant.tool_calls(id 가 없으면 만들어 붙인다)
+     * - user 의 functionResponse → role:tool(tool_call_id 로 짝을 맞춘다)
+     * - inlineData(이미지/오디오) → image_url(data URI) / input_audio. 생각(thought) 파트는 보내지 않는다.
+     */
+    static JSONArray toOpenAiMessages(String systemPrompt, List<Message> history) throws JSONException {
+        JSONArray out = new JSONArray();
+        out.put(new JSONObject().put("role", "system").put("content", systemPrompt));
+        java.util.ArrayDeque<String> pendingIds = new java.util.ArrayDeque<>();   // 아직 결과를 받지 못한 호출 id(순서대로)
+        int seq = 0;
+        for (Message m : history) {
+            JSONArray parts = m.rawParts != null ? m.rawParts : new JSONArray().put(new JSONObject().put("text", m.text));
+            boolean isModel = "model".equals(m.role);
+            StringBuilder text = new StringBuilder();
+            JSONArray content = new JSONArray();                 // user 의 멀티모달 내용
+            JSONArray calls = new JSONArray();
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject p = parts.getJSONObject(i);
+                if (p.optBoolean("thought", false) && !p.has("functionCall")) continue;
+                if (p.has("functionCall")) {
+                    JSONObject fc = p.getJSONObject("functionCall");
+                    String id = fc.optString("id", "");
+                    if (id.isEmpty()) id = "call_" + (++seq) + "_" + fc.optString("name");
+                    pendingIds.add(id);
+                    JSONObject args = fc.optJSONObject("args"); if (args == null) args = new JSONObject();
+                    calls.put(new JSONObject().put("id", id).put("type", "function")
+                            .put("function", new JSONObject().put("name", fc.optString("name")).put("arguments", args.toString())));
+                } else if (p.has("functionResponse")) {
+                    JSONObject fr = p.getJSONObject("functionResponse");
+                    String id = fr.optString("id", "");
+                    if (id.isEmpty()) id = pendingIds.isEmpty() ? "call_x" : pendingIds.poll();
+                    else pendingIds.remove(id);
+                    JSONObject resp = fr.optJSONObject("response");
+                    String result = resp == null ? "" : (resp.has("result") ? resp.optString("result") : resp.optString("error", resp.toString()));
+                    out.put(new JSONObject().put("role", "tool").put("tool_call_id", id).put("content", result));
+                } else if (p.has("inlineData")) {
+                    JSONObject d = p.getJSONObject("inlineData");
+                    String mime = d.optString("mimeType", "application/octet-stream"), data = d.optString("data", "");
+                    if (mime.startsWith("image/")) {
+                        content.put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:" + mime + ";base64," + data)));
+                    } else if (mime.startsWith("audio/")) {
+                        String fmt = mime.substring(6); if (fmt.equals("mpeg")) fmt = "mp3"; if (fmt.equals("x-wav")) fmt = "wav";
+                        content.put(new JSONObject().put("type", "input_audio").put("input_audio", new JSONObject().put("data", data).put("format", fmt)));
+                    } else if (mime.startsWith("video/")) {
+                        content.put(new JSONObject().put("type", "video_url").put("video_url", new JSONObject().put("url", "data:" + mime + ";base64," + data)));
+                    } else {
+                        text.append("[첨부: ").append(mime).append("]");
+                    }
+                } else if (p.has("text")) {
+                    if (isModel) text.append(p.optString("text", ""));
+                    else content.put(new JSONObject().put("type", "text").put("text", p.optString("text", "")));
+                }
+            }
+            if (isModel) {
+                if (text.length() == 0 && calls.length() == 0) continue;
+                JSONObject a = new JSONObject().put("role", "assistant");
+                a.put("content", text.length() == 0 ? JSONObject.NULL : text.toString());
+                if (calls.length() > 0) a.put("tool_calls", calls);
+                out.put(a);
+            } else if (content.length() > 0) {
+                // 글자뿐이면 문자열로, 미디어가 섞여 있으면 파트 배열로 보낸다
+                boolean onlyText = true;
+                for (int i = 0; i < content.length(); i++) if (!"text".equals(content.getJSONObject(i).optString("type"))) { onlyText = false; break; }
+                if (onlyText) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < content.length(); i++) { if (i > 0) sb.append("\n"); sb.append(content.getJSONObject(i).optString("text")); }
+                    out.put(new JSONObject().put("role", "user").put("content", sb.toString()));
+                } else out.put(new JSONObject().put("role", "user").put("content", content));
+            }
+        }
+        return out;
+    }
+
+    /** OpenAI 스트림 한 줄("data: {...}")에서 글자 조각을 꺼낸다. 없으면 null. (테스트 가능하도록 분리) */
     static String parseSseLine(String line) throws JSONException {
         if (line == null || !line.startsWith("data:")) return null;
         String json = line.substring(5).trim();
         if (json.isEmpty() || json.equals("[DONE]")) return null;
         JSONObject o = new JSONObject(json);
-        JSONArray cands = o.optJSONArray("candidates");
-        if (cands == null || cands.length() == 0) {
-            JSONObject fb = o.optJSONObject("promptFeedback");
-            if (fb != null && fb.has("blockReason")) return "\u0000BLOCKED:" + fb.optString("blockReason");
-            return null;
-        }
-        JSONObject content = cands.getJSONObject(0).optJSONObject("content");
-        if (content == null) return null;
-        JSONArray parts = content.optJSONArray("parts");
-        if (parts == null) return null;
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < parts.length(); i++) {
-            JSONObject p = parts.getJSONObject(i);
-            if (p.optBoolean("thought", false)) continue;     // 생각 요약은 말하지 않는다
-            sb.append(p.optString("text", ""));
-        }
-        return sb.length() == 0 ? null : sb.toString();
+        JSONArray choices = o.optJSONArray("choices");
+        if (choices == null || choices.length() == 0) return null;
+        JSONObject delta = choices.getJSONObject(0).optJSONObject("delta");
+        if (delta == null) return null;
+        String c = delta.optString("content", "");
+        return c.isEmpty() ? null : c;
     }
 
-    /** 스트리밍 호출. 전체 응답 텍스트를 돌려준다. 오류는 IOException 으로 던진다(메시지는 사용자에게 보여줄 수 있는 한국어). */
+    /** 스트림으로 조각조각 오는 tool_calls 를 index 별로 이어 붙인다. */
+    static final class CallAcc {
+        final java.util.TreeMap<Integer, String[]> byIndex = new java.util.TreeMap<>();   // index → {id, name, arguments}
+        void add(JSONArray tcs) {
+            for (int i = 0; i < tcs.length(); i++) {
+                JSONObject tc = tcs.optJSONObject(i); if (tc == null) continue;
+                int idx = tc.optInt("index", i);
+                String[] slot = byIndex.get(idx);
+                if (slot == null) { slot = new String[]{"", "", ""}; byIndex.put(idx, slot); }
+                if (tc.has("id") && !tc.isNull("id") && !tc.optString("id").isEmpty()) slot[0] = tc.optString("id");
+                JSONObject fn = tc.optJSONObject("function");
+                if (fn != null) {
+                    if (fn.has("name") && !fn.isNull("name")) slot[1] += fn.optString("name");
+                    if (fn.has("arguments") && !fn.isNull("arguments")) slot[2] += fn.optString("arguments");
+                }
+            }
+        }
+    }
+
+    private HttpURLConnection open(int readTimeoutMs, byte[] body) throws IOException {
+        URL url = new URL(baseUrl.replaceAll("/+$", "") + "/chat/completions");
+        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        current = c;
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(readTimeoutMs);       // 서버가 GPU 를 깨우는 동안 첫 응답이 늦을 수 있다
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setRequestProperty("Authorization", "Bearer " + apiKey);
+        c.setRequestProperty("Accept", "text/event-stream");
+        try (OutputStream os = c.getOutputStream()) { os.write(body); }
+        return c;
+    }
+
+    /** 스트리밍 호출(도구 없음). 전체 응답 텍스트를 돌려준다. 오류는 IOException 으로 던진다(메시지는 사용자에게 보여줄 수 있는 한국어). */
     public String stream(String systemPrompt, List<Message> history, Listener l) throws IOException {
         cancelled = false;
         HttpURLConnection c = null;
         try {
-            URL url = new URL(baseUrl + "/v1beta/models/" + model
-                    + ":streamGenerateContent?alt=sse");
-            c = (HttpURLConnection) url.openConnection();
-            current = c;
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(60000);
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            c.setRequestProperty("x-goog-api-key", apiKey);          // 키는 URL 이 아니라 헤더로 보낸다(로그 유출 방지)
             byte[] bytes;
-            try { bytes = buildBody(systemPrompt, history, 0.9).getBytes(StandardCharsets.UTF_8); }
+            try { bytes = buildBody(model, systemPrompt, history, 0.9, null, true).getBytes(StandardCharsets.UTF_8); }
             catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
-            try (OutputStream os = c.getOutputStream()) { os.write(bytes); }
-
+            c = open(300000, bytes);
             int code = c.getResponseCode();
-            if (code != 200) {
-                String err = readAll(c.getErrorStream());
-                throw new IOException(friendlyError(code, err));
-            }
+            if (code != 200) throw new IOException(friendlyError(code, readAll(c.getErrorStream())));
             StringBuilder all = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -148,14 +230,15 @@ public class GeminiClient {
                     String t;
                     try { t = parseSseLine(line); } catch (JSONException e) { continue; }
                     if (t == null) continue;
-                    if (t.startsWith("\u0000BLOCKED:")) throw new IOException("안전 정책 때문에 답할 수 없는 요청이에요. (" + t.substring(9) + ")");
                     all.append(t);
                     if (l != null) l.onToken(t);
                 }
             }
             return all.toString();
-        } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
-            throw new IOException("인터넷에 연결할 수 없어요. 네트워크를 확인해 주세요.");
+        } catch (java.net.UnknownHostException | java.net.ConnectException e) {
+            throw new IOException("AI 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.");
+        } catch (java.net.SocketTimeoutException e) {
+            throw new IOException("AI 서버 응답이 너무 오래 걸려요. 서버가 깨어나는 중일 수 있으니 잠시 뒤에 다시 말해 주세요.");
         } finally {
             current = null;
             if (c != null) c.disconnect();
@@ -176,8 +259,7 @@ public class GeminiClient {
             } catch (IOException e) {
                 last = e;
                 String m = String.valueOf(e.getMessage());
-                boolean transientServer = m.contains("Gemini 서버에 문제가 있어요(HTTP 500")
-                        || m.contains("HTTP 502") || m.contains("HTTP 503") || m.contains("HTTP 504");
+                boolean transientServer = m.contains("HTTP 502") || m.contains("HTTP 503") || m.contains("HTTP 504");   // GPU 한도 오류(500)는 재시도해도 같아서 제외
                 if (!transientServer || cancelled || attempt == 2) throw e;
                 try { Thread.sleep(1500L * (attempt + 1)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw e; }
             }
@@ -189,25 +271,15 @@ public class GeminiClient {
         cancelled = false;
         HttpURLConnection c = null;
         try {
-            URL url = new URL(baseUrl + "/v1beta/models/" + model + ":streamGenerateContent?alt=sse");
-            c = (HttpURLConnection) url.openConnection();
-            current = c;
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(90000);
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            c.setRequestProperty("x-goog-api-key", apiKey);
             byte[] bytes;
-            try { bytes = buildBody(systemPrompt, history, 0.9, tools).getBytes(StandardCharsets.UTF_8); }
+            try { bytes = buildBody(model, systemPrompt, history, 0.9, tools, true).getBytes(StandardCharsets.UTF_8); }
             catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
-            try (OutputStream os = c.getOutputStream()) { os.write(bytes); }
+            c = open(300000, bytes);
             int code = c.getResponseCode();
             if (code != 200) throw new IOException(friendlyError(code, readAll(c.getErrorStream())));
 
             StringBuilder text = new StringBuilder();
-            JSONArray parts = new JSONArray();
-            Turn[] holder = new Turn[1];
+            CallAcc acc = new CallAcc();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = br.readLine()) != null) {
@@ -217,40 +289,44 @@ public class GeminiClient {
                     if (json.isEmpty() || json.equals("[DONE]")) continue;
                     JSONObject o;
                     try { o = new JSONObject(json); } catch (JSONException e) { continue; }
-                    JSONArray cands = o.optJSONArray("candidates");
-                    if (cands == null || cands.length() == 0) {
-                        JSONObject fb = o.optJSONObject("promptFeedback");
-                        if (fb != null && fb.has("blockReason")) throw new IOException("안전 정책 때문에 답할 수 없는 요청이에요. (" + fb.optString("blockReason") + ")");
-                        continue;
-                    }
-                    JSONObject content = cands.getJSONObject(0).optJSONObject("content");
-                    if (content == null) continue;
-                    JSONArray ps = content.optJSONArray("parts");
-                    if (ps == null) continue;
-                    for (int i = 0; i < ps.length(); i++) {
-                        JSONObject part = ps.getJSONObject(i);
-                        if (part.optBoolean("thought", false) && !part.has("functionCall")) { parts.put(part); continue; }   // 생각 요약은 말하지 않되 보존
-                        parts.put(part);
-                        if (part.has("text") && !part.optBoolean("thought", false)) {
-                            String t = part.optString("text", "");
-                            if (!t.isEmpty()) { text.append(t); if (l != null) l.onToken(t); }
-                        }
-                    }
+                    JSONObject err = o.optJSONObject("error");
+                    if (err != null) throw new IOException(friendlyError(500, o.toString()));
+                    JSONArray choices = o.optJSONArray("choices");
+                    if (choices == null || choices.length() == 0) continue;
+                    JSONObject delta = choices.getJSONObject(0).optJSONObject("delta");
+                    if (delta == null) continue;
+                    String t = delta.optString("content", "");
+                    if (!t.isEmpty()) { text.append(t); if (l != null) l.onToken(t); }
+                    JSONArray tcs = delta.optJSONArray("tool_calls");
+                    if (tcs != null) acc.add(tcs);
                 }
             } catch (JSONException e) {
                 throw new IOException("응답을 읽지 못했어요: " + e.getMessage());
             }
-            Turn turn = new Turn(text.toString(), mergeTextParts(parts));
-            for (int i = 0; i < turn.modelParts.length(); i++) {
-                JSONObject part = turn.modelParts.optJSONObject(i);
-                if (part != null && part.has("functionCall")) {
-                    JSONObject fc = part.optJSONObject("functionCall");
-                    if (fc != null) turn.calls.add(fc);
+            // 모은 결과를 예전 저장 형식(파트 배열)으로 되돌린다: 글 파트 + functionCall 파트들
+            JSONArray parts = new JSONArray();
+            try {
+                if (text.length() > 0) parts.put(new JSONObject().put("text", text.toString()));
+                int n = 0;
+                java.util.List<JSONObject> calls = new java.util.ArrayList<>();
+                for (String[] slot : acc.byIndex.values()) {
+                    if (slot[1].isEmpty()) continue;
+                    JSONObject args;
+                    try { args = slot[2].trim().isEmpty() ? new JSONObject() : new JSONObject(slot[2]); }
+                    catch (JSONException e) { args = new JSONObject(); }
+                    String id = slot[0].isEmpty() ? "call_" + (++n) + "_" + slot[1] : slot[0];
+                    JSONObject fc = new JSONObject().put("name", slot[1]).put("args", args).put("id", id);
+                    parts.put(new JSONObject().put("functionCall", fc));
+                    calls.add(fc);
                 }
-            }
-            return turn;
-        } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
-            throw new IOException("인터넷에 연결할 수 없어요. 네트워크를 확인해 주세요.");
+                Turn turn = new Turn(text.toString(), parts);
+                turn.calls.addAll(calls);
+                return turn;
+            } catch (JSONException e) { throw new IOException("응답 정리 실패: " + e.getMessage()); }
+        } catch (java.net.UnknownHostException | java.net.ConnectException e) {
+            throw new IOException("AI 서버에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.");
+        } catch (java.net.SocketTimeoutException e) {
+            throw new IOException("AI 서버 응답이 너무 오래 걸려요. 서버가 깨어나는 중일 수 있으니 잠시 뒤에 다시 말해 주세요.");
         } finally {
             current = null;
             if (c != null) c.disconnect();
@@ -349,14 +425,22 @@ public class GeminiClient {
 
     static String friendlyError(int code, String body) {
         String msg = "";
-        try { msg = new JSONObject(body).getJSONObject("error").optString("message", ""); } catch (Exception ignore) { }
+        try {
+            JSONObject o = new JSONObject(body);
+            if (o.has("detail")) msg = String.valueOf(o.opt("detail"));
+            else if (o.optJSONObject("error") != null) msg = o.getJSONObject("error").optString("message", "");
+            else if (o.has("message")) msg = o.optString("message");
+        } catch (Exception ignore) { msg = body == null ? "" : body; }
+        String low = msg.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("gpu duration") || low.contains("zerogpu") || (low.contains("quota") && low.contains("gpu")))
+            return "AI 서버의 무료 GPU 사용 한도에 걸렸어요. 서버 관리자가 한도를 풀거나 잠시 뒤에 다시 시도해야 해요.";
         switch (code) {
-            case 400: return msg.contains("API key") ? "API 키가 올바르지 않아요. 키를 다시 확인해 주세요." : "요청이 잘못됐어요: " + shorten(msg);
-            case 401: case 403: return "API 키가 거부됐어요. 키가 맞는지, 사용 설정이 되어 있는지 확인해 주세요.";
-            case 404: return "모델을 찾을 수 없어요. 모델 이름을 확인해 주세요: " + shorten(msg);
-            case 429: return "요청이 너무 많거나 무료 한도를 넘었어요. 잠시 뒤에 다시 해 보세요.";
+            case 401: case 403: return "AI 서버가 내장 키를 받아 주지 않아요(인증 오류).";
+            case 404: return "AI 서버에 요청한 모델이 없어요: " + shorten(msg);
+            case 429: return "AI 서버 요청이 너무 많아요. 잠시 뒤에 다시 시도해 주세요.";
+            case 400: return "요청이 잘못됐어요: " + shorten(msg);
             default:  return code >= 500
-                    ? "Gemini 서버에 문제가 있어요(HTTP " + code + (msg.isEmpty() ? "" : ": " + shorten(msg)) + "). 잠시 뒤에 다시 해 보세요."
+                    ? "AI 서버가 오류를 냈어요(HTTP " + code + (msg.isEmpty() ? "" : ": " + shorten(msg)) + "). 잠시 뒤에 다시 시도해 주세요."
                     : "오류 " + code + ": " + shorten(msg);
         }
     }

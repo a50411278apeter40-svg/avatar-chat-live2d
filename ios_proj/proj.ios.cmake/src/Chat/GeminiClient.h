@@ -1,7 +1,8 @@
 #import <Foundation/Foundation.h>
 #import "Tool.h"
 
-/// Gemini REST 스트리밍(SSE) 클라이언트. 안드로이드 GeminiClient.java 와 같은 규칙(thoughtSignature 보존, 5xx 재시도).
+/// AI 서버 클라이언트: OpenAI API 형식(/v1/chat/completions, SSE, tool_calls). 안드로이드 GeminiClient.java 와 같은 규칙.
+/// 대화 기록은 예전 저장 형식(파트 배열)을 유지하고, 서버로 보낼 때만 OpenAI 메시지로 바꾼다. 키는 내장이라 입력받지 않는다.
 @interface GeminiMessage : NSObject
 @property (nonatomic, copy) NSString *role;                 // user | model
 @property (nonatomic, copy) NSString *text;
@@ -13,7 +14,9 @@
 
 @interface GeminiClient : NSObject
 @property (nonatomic, copy) NSString *baseUrl;
-- (instancetype)initWithKey:(NSString *)key model:(NSString *)model;
+@property (nonatomic, copy) NSString *apiKey;
+- (instancetype)initWithModel:(NSString *)model;
++ (NSArray *)openAiMessages:(NSString *)sys history:(NSArray<GeminiMessage *> *)history;
 - (void)cancel;
 /// 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지).
 extern const int kReactRepeatLimit;
@@ -36,3 +39,7 @@ extern const int kReactRepeatLimit;
 - (NSString *)streamPlain:(NSString *)systemPrompt history:(NSArray<GeminiMessage *> *)history error:(NSString **)error;
 + (NSString *)friendlyErrorForCode:(NSInteger)code body:(NSData *)body;
 @end
+
+extern NSString *const kAIServerBaseUrl;
+extern NSString *const kAIServerApiKey;
+extern NSString *const kAIServerModel;

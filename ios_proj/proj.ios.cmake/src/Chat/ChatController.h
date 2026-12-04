@@ -21,11 +21,9 @@ extern const int kChatMaxToolRounds;
 /// 입력 -> Gemini(도구 호출 포함) 스트리밍 -> 문장별 동작 + 말풍선. 모든 UI 콜백은 메인 스레드에서 호출된다.
 /// 안드로이드 ChatController.java 와 같은 흐름.
 @interface ChatController : NSObject
-- (instancetype)initWithUi:(id<ChatUi>)ui avatar:(Avatar *)avatar apiKey:(NSString *)key model:(NSString *)model;
+- (instancetype)initWithUi:(id<ChatUi>)ui avatar:(Avatar *)avatar model:(NSString *)model;
 @property (nonatomic, readonly) NSInteger toolCount;
 @property (nonatomic, readonly) NSInteger restoredCount;
-- (BOOL)hasKey;
-- (void)setApiKey:(NSString *)key;
 - (void)ask:(NSString *)text;
 /// 글과 함께 올린 파일(사진·소리·영상·문서 등)을 보낸다. 글이 없어도 첨부만으로 보낼 수 있다.
 - (void)ask:(NSString *)text atts:(NSArray<NSDictionary *> *)atts;
