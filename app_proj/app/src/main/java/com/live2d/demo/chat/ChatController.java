@@ -7,6 +7,7 @@ import android.os.Looper;
 import com.live2d.demo.chat.tools.AvatarTools;
 import com.live2d.demo.chat.tools.BrowserTools;
 import com.live2d.demo.chat.tools.FileTools;
+import com.live2d.demo.chat.tools.MoreTools;
 import com.live2d.demo.chat.tools.SystemTools;
 import com.live2d.demo.chat.tools.WebTools;
 
@@ -24,12 +25,21 @@ public class ChatController {
         void hideBubble(long afterMs);
         void setBusy(boolean busy);
         void notice(String msg);
+        /** ReAct 추론·도구 사용·결과를 구름 모양 생각 풍선에 보여 준다(말풍선·TTS 와 완전히 별개). kind = think | act | observe | warn | note */
+        void showThought(String kind, String text);
+        /** 한 번의 응답(생각·도구 사용)이 끝났을 때: 생각 풍선을 잠시 뒤 닫는다. */
+        void endThoughts(long afterMs);
     }
+
+    /** ReAct 연속 호출 한도: 생각 → 도구 → 관찰을 이 횟수까지 이어 간다. */
+    public static final int MAX_TOOL_ROUNDS = 40;
 
     private final Context ctx;
     private final Ui ui;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ChatStore store;
+    private volatile ChatStore store;                       // 현재 대화 폴더의 저장소(대화를 바꾸면 새로 연다)
+    private final ConversationManager convs;                 // 여러 대화 목록·전환·삭제
+    private final AndroidMedia media = new AndroidMedia();   // 영상 프레임·PDF 쪽·썸네일
     private final Avatar avatar;
     private final String systemPrompt;
     private final String model;
@@ -49,13 +59,14 @@ public class ChatController {
         this.ctx = ctx.getApplicationContext();
         this.ui = ui; this.avatar = avatar; this.apiKey = apiKey; this.model = model;
         this.systemPrompt = readAsset("system_prompt.txt");
-        this.store = new ChatStore(new File(ctx.getFilesDir(), "history"));
-        this.store.load();
+        this.convs = new ConversationManager(new File(ctx.getFilesDir(), "history"));
+        openCurrentStore();
 
         // ---- 도구 등록 (데스크톱과 같은 이름): 실패한 그룹은 건너뛰고 앱은 계속 동작
         File work = new File(ctx.getFilesDir(), "workspace");
         tools.addAll(FileTools.build(work));
         tools.addAll(WebTools.build());
+        tools.addAll(MoreTools.build(new MoreTools.FilesDir() { public File get() { return convs.filesDir(convs.currentId()); } }));   // 올린 파일 3 + 추가 9
         tools.addAll(SystemTools.build(sysInfo));
         tools.addAll(AvatarTools.build(avatar, new AvatarTools.Dispatcher() { public void post(Runnable r) { main.post(r); } }));
         if (browserHost != null) tools.addAll(BrowserTools.build(browserHost));
@@ -67,6 +78,82 @@ public class ChatController {
             @Override public void onAllDone() { speaking = false; avatar.setSpeaking(false); maybeIdle(); }
             @Override public void onNotice(String msg) { ChatController.this.ui.notice(msg); }
         });
+    }
+
+    // ---------------------------------------------------------------- 여러 대화 / 첨부
+    private void openCurrentStore() {
+        ChatStore st = new ChatStore(convs.folder(convs.currentId()));
+        st.decoder = media;
+        st.load();
+        this.store = st;
+    }
+
+    private boolean busy() { return worker != null && worker.isAlive(); }
+
+    public List<ConversationManager.Item> conversations(String query) { return convs.search(query); }
+    public String currentConversationId() { return convs.currentId(); }
+    public String currentTitle() { ConversationManager.Item x = convs.get(convs.currentId()); return x == null ? "대화" : x.title; }
+
+    /** 새 대화를 시작한다. 답하는 중이면 거절(기록이 섞이지 않게). */
+    public boolean newConversation() {
+        if (busy()) { ui.notice("답하는 중이라 잠시 뒤에 바꿀 수 있어요."); return false; }
+        stopSpeaking();
+        store.save();
+        convs.newConversation("새 대화");
+        openCurrentStore();
+        return true;
+    }
+
+    public boolean switchConversation(String id) {
+        if (busy()) { ui.notice("답하는 중이라 잠시 뒤에 바꿀 수 있어요."); return false; }
+        if (id.equals(convs.currentId())) return false;
+        stopSpeaking();
+        store.save();
+        if (!convs.switchTo(id)) return false;
+        openCurrentStore();
+        return true;
+    }
+
+    public boolean deleteConversation(String id) {
+        if (busy() && id.equals(convs.currentId())) { ui.notice("답하는 중에는 지금 대화를 지울 수 없어요."); return false; }
+        boolean cur = id.equals(convs.currentId());
+        boolean ok = convs.delete(id);
+        if (ok && cur) openCurrentStore();
+        return ok;
+    }
+
+    public void renameConversation(String id, String title) { convs.rename(id, title); }
+
+    /** 화면에 보여 줄 대화 내용(도구 호출은 생략): [role, text, atts...]. id 가 비면 현재 대화. */
+    public List<GeminiClient.Message> messagesOf(String id) {
+        if (id == null || id.isEmpty() || id.equals(convs.currentId())) return new ArrayList<>(store.messages);
+        ChatStore st = new ChatStore(convs.folder(id));
+        st.load();
+        return new ArrayList<>(st.messages);
+    }
+
+    /** 사진·문서 등을 현재 대화 폴더로 복사한다(이름·크기·종류 메타를 돌려준다). 오래 걸릴 수 있어 백그라운드 스레드에서 부른다. */
+    public JSONObject addUpload(InputStream in, String displayName) throws Exception {
+        return Attachments.save(in, displayName, convs.filesDir(convs.currentId()));
+    }
+
+    public File filesDir() { return convs.filesDir(convs.currentId()); }
+
+    public File thumbnail(JSONObject att) { return thumbnail(att, convs.currentId()); }
+
+    /** 미리보기용 썸네일(JPEG) 파일. 없으면 만들어 캐시한다. convId 는 그 첨부가 속한 대화. */
+    public File thumbnail(JSONObject att, String convId) {
+        try {
+            File f = new File(att.optString("path"));
+            File td = new File(convs.folder(convId), "thumbs");
+            td.mkdirs();
+            File t = new File(td, f.getName() + ".jpg");
+            if (!t.exists()) {
+                byte[] b = media.thumbnail(f, att.optString("kind", FileReader.kindOf(f.getName())), 220);
+                if (b != null) java.nio.file.Files.write(t.toPath(), b);
+            }
+            return t.exists() ? t : null;
+        } catch (Throwable e) { return null; }
     }
 
     public int toolCount() { return tools.size(); }
@@ -85,8 +172,12 @@ public class ChatController {
     }
 
     // ---------------------------------------------------------------- 대화
-    public void ask(final String userText) {
-        if (userText == null || userText.trim().isEmpty()) return;
+    public void ask(final String userText) { ask(userText, null); }
+
+    /** 글과 함께 올린 파일(사진·소리·영상·문서 등)을 보낸다. 글이 없어도 첨부만으로 보낼 수 있다. */
+    public void ask(final String userText, final List<JSONObject> atts) {
+        final boolean hasAtts = atts != null && !atts.isEmpty();
+        if ((userText == null || userText.trim().isEmpty()) && !hasAtts) return;
         if (!hasKey()) { ui.notice("먼저 Gemini API 키를 입력해 주세요."); return; }
         if (worker != null && worker.isAlive()) { ui.notice("아직 대답하는 중이에요."); return; }
         stopSpeaking();
@@ -94,10 +185,15 @@ public class ChatController {
         streamDone = false;
         bubbleText.setLength(0);
         ui.setBusy(true);
-        ui.showBubble(userText, true);
-        store.add("user", userText);
+        final String shown = (userText == null || userText.trim().isEmpty()) ? "(파일 " + atts.size() + "개)" : userText;
+        ui.showBubble(shown + (hasAtts ? "  📎" + atts.size() : ""), true);
+        final String sendText = userText == null ? "" : userText;
+        store.add("user", sendText, atts);
+        convs.touch(convs.currentId(), store.messages.size(), shown);
         avatar.setExpression("thinking", 0.5);
-        final List<GeminiClient.Message> hist = new ArrayList<>(store.forModel());
+        final ChatStore turnStore = store;                 // 이 응답이 속한 대화(응답 중에는 전환이 막혀 있지만, 끝까지 같은 저장소에 쓴다)
+        final String turnId = convs.currentId();
+        final List<GeminiClient.Message> hist = new ArrayList<>(turnStore.forModel());
         final int startSize = hist.size();
         client = new GeminiClient(apiKey, model);
         final StreamParser parser = new StreamParser();
@@ -107,17 +203,25 @@ public class ChatController {
             @Override public void run() {
                 String err = null;
                 try {
-                    client.runWithTools(systemPrompt, hist, tools, 10, new GeminiClient.Listener() {
+                    client.runWithTools(systemPrompt, hist, tools, MAX_TOOL_ROUNDS, new GeminiClient.Listener() {
                         @Override public void onToken(String t) {
                             full.append(t);
                             for (final StreamParser.Segment s : parser.feed(t)) enqueue(s);
                         }
                     }, new GeminiClient.ToolObserver() {
-                        @Override public void onToolStart(final String name, JSONObject args) {
-                            // 도구가 도는 동안 말풍선에 진행 상황을 보여 준다
-                            main.post(new Runnable() { public void run() { if (!speaking) ui.showBubble(toolLabel(name), false); } });
+                        // 도구 사용은 말풍선이 아니라 생각 풍선(구름)에 한국어로 보여 준다
+                        @Override public void onToolStart(final String name, final JSONObject args) { thought("act", ReactText.describeCall(name, args)); }
+                        @Override public void onToolEnd(String name, String result) {
+                            String sum = ReactText.summarizeResult(name, result);
+                            thought(sum.startsWith("⚠") ? "warn" : "observe", sum.startsWith("⚠ ") ? sum.substring(2) : sum);
                         }
-                        @Override public void onToolEnd(String name, String result) { }
+                        @Override public void onNote(final String message) {
+                            thought("note", message);
+                            if (message.endsWith("여기서 마무리해요")) {
+                                // 한도에 닿으면 조용히 끝내지 않고 지금까지 알아낸 것을 말하게 한다
+                                for (final StreamParser.Segment s : new StreamParser().feedAll("여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요.")) enqueue(s);
+                            }
+                        }
                     });
                     for (StreamParser.Segment s : parser.flush()) enqueue(s);
                 } catch (Exception e) {
@@ -125,25 +229,20 @@ public class ChatController {
                 }
                 final String error = err;
                 final String reply = StreamParser.stripTags(full.toString());
-                main.post(new Runnable() { public void run() { finishTurn(error, reply); } });
+                main.post(new Runnable() { public void run() { finishTurn(error, reply, turnStore, turnId); } });
             }
         }, "gemini-stream");
         worker.start();
     }
 
-    static String toolLabel(String name) {
-        switch (name) {
-            case "google_search": case "duckduckgo_search": return "검색하는 중…";
-            case "wikipedia": return "백과사전을 찾는 중…";
-            case "arxiv": return "논문을 찾는 중…";
-            case "navigate_browser": case "click_element": case "extract_text": case "extract_hyperlinks": case "get_elements": return "웹페이지를 보는 중…";
-            case "read_file": case "write_file": case "list_directory": case "file_search": case "copy_file": case "move_file": case "file_delete": return "파일을 다루는 중…";
-            case "system_status": return "폰 상태를 확인하는 중…";
-            default: return "처리하는 중…";
-        }
+    /** 생각 풍선에 한 줄 추가(메인 스레드에서 UI 갱신). */
+    private void thought(final String kind, final String text) {
+        if (text == null || text.isEmpty()) return;
+        main.post(new Runnable() { public void run() { if (!cancelled) ui.showThought(kind, text); } });
     }
 
     private void enqueue(final StreamParser.Segment s) {
+        if (s.think) { thought("think", s.text); return; }              // [think:...] 는 말하지 않고 생각 풍선에만
         main.post(new Runnable() { public void run() {
             if (cancelled) return;
             for (StreamParser.Action a : s.actions) avatar.run(a);          // 이 문장 시작 시점에 동작 실행
@@ -166,9 +265,10 @@ public class ChatController {
         }
     }
 
-    private void finishTurn(String error, String reply) {
+    private void finishTurn(String error, String reply, ChatStore st, String cid) {
         streamDone = true;
         ui.setBusy(false);
+        ui.endThoughts(7000);                                  // 생각 풍선은 말풍선보다 오래 남겨 읽을 시간을 준다
         if (error != null) {
             ui.notice(error);
             ui.showBubble(error, false);
@@ -176,17 +276,19 @@ public class ChatController {
             avatar.setExpression("worried", 0.6);
         }
         if (reply != null && !reply.isEmpty()) {
-            store.add("model", reply);
-            store.save();
-            maybeSummarizeAsync();
+            st.add("model", reply);
+            st.save();
+            convs.touch(cid, st.messages.size(), null);
+            maybeSummarizeAsync(st);
         } else if (error != null) {
-            store.removeLastIfUser();
-            store.save();
+            st.removeLastIfUser();
+            st.save();
+            convs.touch(cid, st.messages.size(), null);
         }
         if (!speaker.isBusy()) maybeIdle();
     }
 
-    private void maybeSummarizeAsync() {
+    private void maybeSummarizeAsync(final ChatStore store) {
         if (!store.needsSummary()) return;
         new Thread(new Runnable() { public void run() {
             try {

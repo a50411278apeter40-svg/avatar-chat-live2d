@@ -201,11 +201,16 @@
     return nil;
 }
 
+const int kReactRepeatLimit = 3;
+
 - (BOOL)runWithTools:(NSString *)sys history:(NSMutableArray<GeminiMessage *> *)history tools:(NSArray<id<ChatTool>> *)tools maxRounds:(int)maxRounds
-             onToken:(void (^)(NSString *))onToken onToolStart:(void (^)(NSString *))onToolStart result:(NSString **)result error:(NSString **)error {
+             onToken:(void (^)(NSString *))onToken onToolStart:(void (^)(NSString *, NSDictionary *))onToolStart
+           onToolEnd:(void (^)(NSString *, NSString *))onToolEnd onNote:(void (^)(NSString *))onNote
+              result:(NSString **)result error:(NSString **)error {
     NSMutableString *all = [NSMutableString string];
     NSMutableDictionary<NSString *, id<ChatTool>> *byName = [NSMutableDictionary dictionary];
     for (id<ChatTool> t in tools) byName[t.name] = t;
+    NSMutableArray<NSString *> *recent = [NSMutableArray array];          // 같은 호출 반복 감지
     for (int round = 0; round < maxRounds; round++) {
         NSString *err = nil;
         SseTask *st = [self streamTurn:sys history:history tools:tools onToken:onToken error:&err];
@@ -218,25 +223,38 @@
         // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가
         [history addObject:[GeminiMessage role:@"model" parts:modelParts]];
         NSMutableArray *responses = [NSMutableArray array];
+        // 한 번에 여러 도구를 동시에 부를 수 있다. 모두 실행한 결과를 한꺼번에 돌려주고, 모델이 보고 또 부를 수 있다(연속 호출).
+        if (calls.count > 1 && onNote) onNote([NSString stringWithFormat:@"도구 %lu개를 한꺼번에 써요", (unsigned long)calls.count]);
         for (NSDictionary *fc in calls) {
+            if (_cancelled) break;
             NSString *name = fc[@"name"] ?: @"";
             NSDictionary *args = [fc[@"args"] isKindOfClass:NSDictionary.class] ? fc[@"args"] : @{};
-            if (onToolStart) onToolStart(name);
+            if (onToolStart) onToolStart(name, args);
+            NSData *aj = [NSJSONSerialization dataWithJSONObject:args options:NSJSONWritingSortedKeys error:nil];
+            NSString *sig = [NSString stringWithFormat:@"%@|%@", name, aj ? [[NSString alloc] initWithData:aj encoding:NSUTF8StringEncoding] : @""];
+            [recent addObject:sig];
+            BOOL repeated = recent.count >= (NSUInteger)kReactRepeatLimit;
+            for (int k = 1; repeated && k <= kReactRepeatLimit; k++) if (![recent[recent.count - k] isEqualToString:sig]) repeated = NO;
             NSString *res;
             id<ChatTool> t = byName[name];
-            if (!t) res = [NSString stringWithFormat:@"오류: 알 수 없는 도구 '%@'", name];
+            if (repeated) {
+                res = [NSString stringWithFormat:@"경고: 같은 도구(%@)를 같은 인자로 %d번 연속 불렀어요. 같은 결과만 나와요. 다른 도구나 다른 인자로 바꿔서 시도하거나, 지금까지 알아낸 것으로 사용자에게 답하세요.", name, kReactRepeatLimit];
+                if (onNote) onNote(@"같은 방법이 반복돼서 다른 방법을 찾아요");
+            } else if (!t) res = [NSString stringWithFormat:@"오류: 알 수 없는 도구 '%@'", name];
             else {
                 @try { res = [t run:args]; }
                 @catch (NSException *e) { res = [NSString stringWithFormat:@"오류: %@: %@", e.name, e.reason ?: @""]; }
             }
             if (!res) res = @"";
             if (res.length > 12000) res = [[res substringToIndex:12000] stringByAppendingString:@"\n...(너무 길어 잘렸어요)"];
+            if (onToolEnd) onToolEnd(name, res);
             NSMutableDictionary *fr = [@{@"name": name, @"response": @{[res hasPrefix:@"오류"] ? @"error" : @"result": res}} mutableCopy];
             if (fc[@"id"]) fr[@"id"] = fc[@"id"];
             [responses addObject:@{@"functionResponse": fr}];
         }
         [history addObject:[GeminiMessage role:@"user" parts:responses]];
         if (_cancelled) break;
+        if (round == maxRounds - 1 && onNote) onNote([NSString stringWithFormat:@"도구를 %d번 써서 여기서 마무리해요", maxRounds]);
     }
     *result = all;
     return YES;

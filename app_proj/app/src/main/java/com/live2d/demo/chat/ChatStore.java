@@ -39,7 +39,7 @@ public class ChatStore {
                 JSONArray a = o.optJSONArray("messages");
                 if (a != null) for (int i = 0; i < a.length(); i++) {
                     JSONObject m = a.getJSONObject(i);
-                    messages.add(new GeminiClient.Message(m.getString("role"), m.getString("text")));
+                    messages.add(withAtts(new GeminiClient.Message(m.getString("role"), m.getString("text")), m.optJSONArray("atts")));
                 }
                 normalize();
                 return;
@@ -54,7 +54,7 @@ public class ChatStore {
             List<String> lines = Files.readAllLines(log.toPath(), StandardCharsets.UTF_8);
             List<GeminiClient.Message> all = new ArrayList<>();
             for (String ln : lines) {
-                try { JSONObject m = new JSONObject(ln); all.add(new GeminiClient.Message(m.getString("role"), m.getString("text"))); }
+                try { JSONObject m = new JSONObject(ln); all.add(withAtts(new GeminiClient.Message(m.getString("role"), m.getString("text")), m.optJSONArray("atts"))); }
                 catch (Exception ignore) { }
             }
             int from = Math.max(0, all.size() - 40);
@@ -67,29 +67,46 @@ public class ChatStore {
     synchronized void normalize() {
         List<GeminiClient.Message> out = new ArrayList<>();
         for (GeminiClient.Message m : messages) {
-            if (m.text == null || m.text.trim().isEmpty()) continue;
+            if ((m.text == null || m.text.trim().isEmpty()) && m.atts.isEmpty()) continue;
             if (out.isEmpty()) { if (!m.role.equals("user")) continue; out.add(m); continue; }
             GeminiClient.Message last = out.get(out.size() - 1);
-            if (last.role.equals(m.role)) {      // 같은 역할이 연속이면 합친다
-                out.set(out.size() - 1, new GeminiClient.Message(m.role, last.text + "\n" + m.text));
+            if (last.role.equals(m.role)) {      // 같은 역할이 연속이면 합친다(첨부도 함께)
+                GeminiClient.Message merged = new GeminiClient.Message(m.role, last.text + "\n" + m.text);
+                merged.atts.addAll(last.atts); merged.atts.addAll(m.atts);
+                out.set(out.size() - 1, merged);
             } else out.add(m);
         }
         messages.clear();
         messages.addAll(out);
     }
 
-    public synchronized void add(String role, String text) {
-        messages.add(new GeminiClient.Message(role, text));
+    public synchronized void add(String role, String text) { add(role, text, null); }
+
+    /** 첨부가 있으면 메타(이름·경로·종류·크기)만 로그에 남긴다. 파일 내용은 대화 폴더 files/ 에 있다. */
+    public synchronized void add(String role, String text, List<JSONObject> atts) {
+        GeminiClient.Message m = new GeminiClient.Message(role, text);
+        if (atts != null) m.atts.addAll(atts);
+        messages.add(m);
         try (FileOutputStream f = new FileOutputStream(log, true)) {
-            f.write((new JSONObject().put("t", System.currentTimeMillis()).put("role", role).put("text", text).toString() + "\n")
-                    .getBytes(StandardCharsets.UTF_8));
+            JSONObject o = new JSONObject().put("t", System.currentTimeMillis()).put("role", role).put("text", text);
+            if (atts != null && !atts.isEmpty()) o.put("atts", new JSONArray(atts));
+            f.write((o.toString() + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignore) { }
+    }
+
+    private static GeminiClient.Message withAtts(GeminiClient.Message m, JSONArray a) {
+        if (a != null) for (int i = 0; i < a.length(); i++) { JSONObject x = a.optJSONObject(i); if (x != null) m.atts.add(x); }
+        return m;
     }
 
     public synchronized void save() {
         try {
             JSONArray a = new JSONArray();
-            for (GeminiClient.Message m : messages) a.put(new JSONObject().put("role", m.role).put("text", m.text));
+            for (GeminiClient.Message m : messages) {
+                JSONObject o = new JSONObject().put("role", m.role).put("text", m.text);
+                if (!m.atts.isEmpty()) o.put("atts", new JSONArray(m.atts));
+                a.put(o);
+            }
             File tmp = new File(dir, "state.json.tmp");
             Files.write(tmp.toPath(), new JSONObject().put("summary", summary).put("messages", a).toString().getBytes(StandardCharsets.UTF_8));
             Files.move(tmp.toPath(), state.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -109,9 +126,31 @@ public class ChatStore {
             out.add(new GeminiClient.Message("user", "[이전 대화 요약]\n" + summary));
             out.add(new GeminiClient.Message("model", "네, 이전 대화 내용을 기억하고 있어요."));
         }
-        out.addAll(messages);
+        // 첨부가 있는 사용자 메시지 중 가장 최근 KEEP_ATT_TURNS 개만 실제 내용(이미지·소리 등)을 보낸다.
+        // 오래된 것은 '이름만 있는 글자'로 줄여, 긴 대화에서 요청이 계속 커지지 않게 한다. AI 는 필요하면 도구로 다시 읽는다.
+        int withAtts = 0;
+        for (GeminiClient.Message m : messages) if (m.role.equals("user") && !m.atts.isEmpty()) withAtts++;
+        int seen = 0;
+        for (GeminiClient.Message m : messages) {
+            if (m.atts.isEmpty() || !m.role.equals("user")) { out.add(m); continue; }
+            seen++;
+            if (withAtts - seen < KEEP_ATT_TURNS) {
+                out.add(new GeminiClient.Message(m.role, Attachments.messageParts(m.text, m.atts, decoder)));
+            } else {
+                StringBuilder sb = new StringBuilder(m.text == null ? "" : m.text);
+                sb.append("\n[예전에 올린 파일:");
+                for (JSONObject a : m.atts) sb.append(' ').append(Attachments.describe(a));
+                sb.append(" — 내용이 필요하면 read_uploaded_file 도구로 다시 읽을 수 있어요]");
+                out.add(new GeminiClient.Message(m.role, sb.toString()));
+            }
+        }
         return out;
     }
+
+    public static final int KEEP_ATT_TURNS = 2;
+
+    /** 영상·PDF 변환기(안드로이드 구현). */
+    public volatile Attachments.MediaDecoder decoder;
 
     public synchronized boolean needsSummary() {
         int users = 0;

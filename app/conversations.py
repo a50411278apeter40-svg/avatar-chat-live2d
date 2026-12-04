@@ -79,7 +79,8 @@ class ConversationStore:
 
     def _migrate_legacy(self):
         """예전 단일 대화를 '이전 대화' 로 옮긴다(원본 파일은 그대로 둔다)."""
-        if self.items:
+        mark = self.root / ".migrated"
+        if self.items or mark.exists():                 # 한 번만 옮긴다(모두 지웠다고 지운 대화가 되살아나면 안 된다)
             return
         old_state, old_log = self.root / "state.json", self.root / "log.jsonl"
         if not (old_state.exists() or old_log.exists()):
@@ -93,6 +94,10 @@ class ConversationStore:
         self.items.append({"id": cid, "title": "이전 대화", "created": _now(), "updated": _now(), "count": 0})
         self.current_id = cid
         self._write_meta(cid, "이전 대화")
+        try:
+            mark.write_text("1", encoding="utf-8")
+        except Exception:
+            pass
         self._save_index()
 
     def _write_meta(self, cid: str, title: str):

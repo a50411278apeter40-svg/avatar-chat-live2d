@@ -1,5 +1,6 @@
 #import "ChatOverlay.h"
 #import "Avatar.h"
+#import "ThoughtCloudView.h"
 
 static NSString *const kKeyDefaults = @"gemini_api_key";
 static NSString *const kModel = @"gemma-4-26b-a4b-it";
@@ -12,6 +13,8 @@ static NSString *const kModel = @"gemma-4-26b-a4b-it";
     Avatar *_avatar;
     ChatController *_ctl;
     UILabel *_bubble;
+    ThoughtCloudView *_thought;                      // ReAct 추론·도구 사용을 보여 주는 구름 모양 생각 풍선(말풍선과 별개)
+    dispatch_block_t _thoughtHide;
     UIView *_bar;
     UITextField *_field;
     UIButton *_send, *_gearBtn;
@@ -49,6 +52,11 @@ static NSString *const kModel = @"gemma-4-26b-a4b-it";
     _bubble.layer.cornerRadius = 16; _bubble.layer.masksToBounds = YES;
     _bubble.alpha = 0;
     [h addSubview:_bubble];
+
+    // 생각 풍선(구름): 말풍선은 위쪽, 생각 풍선은 그 아래 왼쪽에 놓아 서로 겹치지 않게 한다. 꼬리는 아바타(오른쪽)를 가리킨다.
+    _thought = [ThoughtCloudView new];
+    _thought.tailRight = YES;
+    [h addSubview:_thought];
 
     // 하단 입력창
     _bar = [UIView new];
@@ -114,6 +122,9 @@ static CGFloat _kbInset = 0;
     CGSize fit = [_bubble sizeThatFits:CGSizeMake(bw - 28, CGFLOAT_MAX)];
     CGFloat bh = MIN(fit.height + 20, H * 0.34);
     _bubble.frame = CGRectMake(margin + 12, sa.top + 58, bw, MAX(bh, 40));
+    // 생각 풍선: 말풍선 아래 왼쪽, 화면 폭의 약 3/4 까지만(오른쪽은 아바타 자리)
+    CGSize ts = [_thought sizeForMaxWidth:W * 0.76];
+    _thought.frame = CGRectMake(margin, sa.top + 58 + 56, ts.width, MIN(ts.height, H * 0.42));
 }
 
 // ---- ChatUi ---------------------------------------------------------------------------
@@ -136,6 +147,25 @@ static CGFloat _kbInset = 0;
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)), dispatch_get_main_queue(), _hideBlock);
 }
+- (void)showThought:(NSString *)text kind:(NSString *)kind {
+    if (_thoughtHide) { dispatch_block_cancel(_thoughtHide); _thoughtHide = nil; }
+    [_thought addKind:kind text:text];
+    [self layout];
+    [_thought setNeedsDisplay];
+}
+- (void)endThoughtsAfter:(NSTimeInterval)sec {
+    if (_thoughtHide) dispatch_block_cancel(_thoughtHide);
+    __weak ChatOverlay *w = self;
+    _thoughtHide = dispatch_block_create((dispatch_block_flags_t)0, ^{
+        ChatOverlay *s = w;            // 약한 참조는 강한 참조로 한 번 받은 뒤에 쓴다
+        if (s) [s->_thought clear];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)), dispatch_get_main_queue(), _thoughtHide);
+}
+- (void)clearThoughts {
+    if (_thoughtHide) { dispatch_block_cancel(_thoughtHide); _thoughtHide = nil; }
+    [_thought clear];
+}
 - (void)setBusy:(BOOL)busy { _send.enabled = !busy; _send.alpha = busy ? 0.4 : 1.0; }
 - (void)notice:(NSString *)msg { _status.text = msg; }
 
@@ -144,6 +174,7 @@ static CGFloat _kbInset = 0;
     NSString *t = _field.text ?: @"";
     if ([[t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0) return;
     _field.text = @"";
+    [self clearThoughts];                              // 새 질문: 지난 생각은 지우고 새로 시작
     [_ctl ask:t];
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)tf { [self onSend]; return NO; }

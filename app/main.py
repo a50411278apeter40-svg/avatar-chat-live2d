@@ -221,7 +221,9 @@ class App:
             log(f"숨길 파츠(광고/배너): {ads}")
 
         from bubble import Bubble
+        from thought_bubble import ThoughtBubble
         self.bubble = Bubble(self.root)
+        self.thought = ThoughtBubble(self.root)            # ReAct 추론·도구 사용을 보여 주는 구름 모양 생각 풍선(말풍선과 별개)
 
         step("4.TTS/오디오 플레이어")
 
@@ -264,7 +266,7 @@ class App:
         step("6.입력창 구성")
         self.overlay.set_handlers(on_pet=self._on_pet, on_close=self.shutdown)
         self._build_input_window()
-        self.work: "queue.Queue[str]" = queue.Queue()
+        self.work: "queue.Queue[tuple]" = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
         threading.Thread(target=self._load_stt, daemon=True).start()
 
@@ -289,7 +291,7 @@ class App:
             if self.overlay.window is not None: glfw.hide_window(self.overlay.window)
         except Exception:
             pass
-        for w in (self.input_win, self.bubble.win):
+        for w in (self.input_win, self.bubble.win, self.thought.win):
             try:
                 w.withdraw()
             except Exception:
@@ -319,13 +321,21 @@ class App:
         self.mic_btn = tk.Button(f, text="🎤", width=3, relief="flat", bg="#2b3042", fg="white",
                                  activebackground="#ff5d6c", command=self.toggle_mic)
         self.mic_btn.pack(side="left", padx=(0, 6))
+        tk.Button(f, text="📎", width=3, relief="flat", bg="#2b3042", fg="white",
+                  command=self.pick_files).pack(side="left", padx=(0, 6))
         self.entry = tk.Entry(f, width=26, bg="#2b3042", fg="white", insertbackground="white", relief="flat")
         self.entry.pack(side="left", ipady=5)
         self.entry.bind("<Return>", lambda e: self._submit())
         tk.Button(f, text="↵", width=3, relief="flat", bg="#7aa7ff", command=self._submit).pack(side="left", padx=(6, 0))
+        tk.Button(f, text="💬", width=3, relief="flat", bg="#2b3042", fg="white",
+                  command=self.open_chats).pack(side="left", padx=(6, 0))
         tk.Button(f, text="✕", width=2, relief="flat", bg="#2b3042", fg="white", command=self.shutdown).pack(side="left", padx=(6, 0))
+        self.chip_row = tk.Frame(w, bg="#1c1f2b")          # 보낼 첨부 파일 미리보기 줄 (비어 있으면 숨김)
         self.heard = tk.Label(w, text="", bg="#1c1f2b", fg="#9fc2ff", font=("TkDefaultFont", 9))
         self.heard.pack(fill="x")
+        self.pending: list = []                            # 아직 보내지 않은 첨부 [att,...]
+        self._chat_win = None
+        w.bind("<Control-v>", lambda e: None)
 
     def _place_input(self):
         x, y, w, h = self.overlay.window_rect()
@@ -340,15 +350,79 @@ class App:
 
     def _submit(self):
         t = self.entry.get().strip()
-        if not t:
+        if not t and not self.pending:
             return
         self.entry.delete(0, "end")
+        if t in ("/새대화", "/new"):
+            self.new_chat()
+            return
+        if t in ("/대화", "/대화목록", "/chats"):
+            self.open_chats()
+            return
         if t in ("/초기화", "/reset", "/기억초기화"):
             self.agent.reset()                      # 모델이 기억하는 대화만 비움 (history/log.jsonl 은 보관)
             self.bubble.show("대화 기억을 초기화했어요. (기록 파일은 보관돼요)", 1.5)
             self.bubble.hide(after_ms=3000)
             return
         self.ask(t)
+
+    # ---------------------------------------------------------------- 첨부 / 대화 목록
+    def pick_files(self):
+        """파일 선택 창을 열어 현재 대화 폴더로 복사하고, 입력창 아래에 미리보기 칩으로 보여 준다."""
+        from tkinter import filedialog
+        paths = filedialog.askopenfilenames(parent=self.input_win, title="AI 에게 보낼 파일 선택 (이미지·영상·오디오·문서·압축 등 모두)")
+        for p in paths:
+            try:
+                att = self.agent.add_upload(p)
+            except Exception as e:
+                self.heard.config(text=f"첨부 실패: {type(e).__name__}: {str(e)[:80]}")
+                continue
+            self.pending.append(att)
+        self._render_chips()
+
+    def _render_chips(self):
+        from chat_window import AttachmentChip
+        for c in self.chip_row.winfo_children():
+            c.destroy()
+        if not self.pending:
+            self.chip_row.pack_forget()
+            self._place_input()
+            return
+        self.chip_row.pack(fill="x", padx=6, pady=(0, 4), before=self.heard)
+        for att in self.pending:
+            AttachmentChip(self.chip_row, self.agent, att, on_remove=self._remove_pending, size=56).pack(side="left", padx=3)
+        self._place_input()
+
+    def _remove_pending(self, att):
+        self.pending = [a for a in self.pending if a is not att and a.get("name") != att.get("name")]
+        self._render_chips()
+
+    def open_chats(self):
+        if self._chat_win is not None:
+            try:
+                if self._chat_win.winfo_exists():
+                    self._chat_win.lift()
+                    self._chat_win.focus_force()
+                    return
+            except Exception:
+                pass
+        from chat_window import ChatWindow
+        self._chat_win = ChatWindow(self.root, self.agent, on_switched=self._after_switch)
+
+    def _after_switch(self):
+        """대화를 바꾸거나 새로 만든 뒤: 보낼 첨부를 비우고 인사 말풍선."""
+        self.pending = []
+        self._render_chips()
+        self.bubble.show(f"'{self.agent.conversations()[0]['title'] if self.agent.conversations() else '대화'}' 로 이동했어요.", 1.2)
+        self.bubble.hide(after_ms=2500)
+
+    def new_chat(self):
+        if self.busy or self.agent.busy:
+            self.bubble.show("답하는 중이라 잠시 뒤에 새 대화를 만들 수 있어요.", 1.2)
+            self.bubble.hide(after_ms=2500)
+            return
+        if self.agent.new_chat():
+            self._after_switch()
 
     # ---------------------------------------------------------------- STT
     def _load_stt(self):
@@ -401,18 +475,26 @@ class App:
     def ask(self, text: str):
         self.player.stop()
         self.agent.cancel()
-        self.bubble.show(text, 0.0, user=True)
+        atts, self.pending = list(self.pending), []
+        shown = text or ("(파일 " + str(len(atts)) + "개)")
+        self.bubble.show(shown + (f"  📎{len(atts)}" if atts else ""), 0.0, user=True)
         self.bubble.hide(after_ms=1400)
         self.engine.set_expression("thinking", 0.5)
-        self.work.put(text)
+        self.thought.hide()                                # 새 질문: 지난 생각은 지우고 새로 시작
+        self._render_chips()
+        self.work.put((text, atts))
 
     def _worker(self):
         """LLM 스트리밍 + TTS 합성(문장 단위 파이프라인). UI 는 건드리지 않고 events 로만 알린다."""
         while True:
-            text = self.work.get()
-            # 쌓인 입력이 있으면 마지막 것만 처리
+            item = self.work.get()
+            # 쌓인 입력이 있으면 마지막 것만 처리 (단, 첨부가 있는 이전 입력은 버리지 않고 합친다)
             while not self.work.empty():
-                text = self.work.get_nowait()
+                nxt = self.work.get_nowait()
+                if isinstance(item, tuple) and item[1]:
+                    nxt = (nxt[0] if isinstance(nxt, tuple) else nxt, item[1] + (nxt[1] if isinstance(nxt, tuple) else []))
+                item = nxt
+            text, atts = item if isinstance(item, tuple) else (item, [])
             self.busy = True
             if self.stt and self.mic_on:
                 self.stt.pause()
@@ -429,7 +511,8 @@ class App:
             th = threading.Thread(target=synth_loop, daemon=True)
             th.start()
             try:
-                self.agent.stream_reply(text, on_segment=lambda s: seg_q.put(s))
+                self.agent.stream_reply(text, on_segment=lambda s: seg_q.put(s), attachments=atts,
+                                         on_thought=lambda k, t: self.events.put(("thought", k, t)))
             except Exception as e:
                 self.events.put(("error", f"{type(e).__name__}: {str(e)[:120]}"))
             seg_q.put(None)
@@ -466,6 +549,8 @@ class App:
         elif kind == "clip_end":
             if not self.player.busy:
                 self.engine.set_speaking(False)
+        elif kind == "thought":
+            self.thought.add(ev[1], ev[2])                 # 추론·도구 사용·결과 → 구름 모양 생각 풍선(TTS 로 읽지 않는다)
         elif kind == "turn_done":
             self._pending_turn_done = True
         elif kind == "stt_status":
@@ -532,11 +617,13 @@ class App:
         self.overlay.end_frame()                           # Draw
 
         self.bubble.set_anchor(*self.overlay.head_anchor())
+        self.thought.set_anchor(*self.overlay.head_anchor(), self.overlay.window_rect())
         self._place_input()
 
         if self._pending_turn_done and not self.player.busy:
             self._pending_turn_done = False
             self.bubble.hide(after_ms=2600)
+            self.thought.hide(after_ms=7000)               # 생각 풍선은 말풍선보다 오래 남겨 읽을 시간을 준다
             self.engine.set_expression("neutral")
             if self.stt and self.mic_on:
                 self.stt.resume()

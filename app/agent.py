@@ -23,7 +23,8 @@ from prompts import build_system_prompt
 from stream_parser import Segment, StreamParser, strip_tags
 
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemma-4-26b-a4b-it")
-MAX_TOOL_ROUNDS = 12   # 화면 조작/브라우저는 여러 단계가 필요하다
+MAX_TOOL_ROUNDS = 40   # ReAct: 생각 -> 도구 -> 관찰을 이 횟수까지 이어 간다(화면 조작·조사·코딩은 수십 단계가 필요하다)
+REPEAT_LIMIT = 3       # 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지)
 
 
 def _text_of(chunk: AIMessageChunk) -> str:
@@ -38,6 +39,55 @@ def _text_of(chunk: AIMessageChunk) -> str:
         elif isinstance(part, dict) and part.get("type") == "text":
             out.append(part.get("text", ""))
     return "".join(out)
+
+
+_TOOL_KO = {
+    "google_search": "구글에서 검색", "duckduckgo_search": "덕덕고에서 검색", "wikipedia": "위키백과 찾기", "arxiv": "논문 찾기",
+    "read_file": "파일 읽기", "write_file": "파일 쓰기", "list_directory": "폴더 보기", "file_search": "파일 찾기",
+    "copy_file": "파일 복사", "move_file": "파일 옮기기", "file_delete": "파일 지우기",
+    "Python_REPL": "파이썬 실행", "navigate_browser": "웹페이지 열기", "click_element": "웹페이지 클릭", "extract_text": "웹페이지 글 읽기",
+    "extract_hyperlinks": "웹페이지 링크 보기", "get_elements": "웹페이지 요소 찾기", "current_webpage": "현재 웹페이지 확인", "previous_webpage": "뒤로 가기",
+    "screen_capture": "화면 보기", "mouse_move": "마우스 이동", "mouse_click": "마우스 클릭", "mouse_drag": "마우스 끌기", "mouse_scroll": "마우스 스크롤",
+    "keyboard_type": "글자 입력", "keyboard_press": "키 누르기", "wait_seconds": "잠시 기다리기",
+    "process_list": "실행 중인 프로그램 보기", "process_info": "프로그램 정보 보기", "process_kill": "프로그램 끄기", "process_start": "프로그램 실행", "system_status": "컴퓨터 상태 보기",
+    "media_read": "이미지·영상·소리 확인", "media_info": "미디어 정보 보기",
+    "list_uploaded_files": "올린 파일 목록 보기", "read_uploaded_file": "올린 파일 읽기", "read_uploaded_zip_member": "압축 파일 안 읽기",
+    "calculator": "계산", "unit_convert": "단위 바꾸기", "datetime_info": "날짜·시간 확인", "weather": "날씨 확인", "fetch_webpage": "웹페이지 본문 읽기",
+    "translate_text": "번역", "text_stats": "글자 수 세기", "random_pick": "무작위 고르기", "encode_decode": "인코딩·해시",
+    "avatar_expression": "표정 바꾸기", "avatar_gesture": "동작 하기", "avatar_model_motion": "모션 재생",
+}
+_KEY_ARGS = ("query", "url", "file_path", "dir_path", "name", "expression", "place", "text", "command", "code", "source_path", "pattern", "key", "keys", "member", "x")
+
+
+def describe_call(name: str, args: dict) -> str:
+    """도구 호출을 한국어 한 줄로: '구글에서 검색: 서울 날씨'. 긴 값은 줄여서 보여 준다."""
+    label = _TOOL_KO.get(name, name)
+    shown = ""
+    for k in _KEY_ARGS:
+        if k in args and str(args[k]).strip():
+            shown = str(args[k]).strip().replace("\n", " ")
+            break
+    if not shown and args:
+        k0 = sorted(args)[0]                       # 키 순서는 구현마다 다르니(iOS 사전은 순서가 없다) 정렬한 첫 키를 쓴다
+        shown = f"{k0}={args[k0]}"
+    shown = shown if len(shown) <= 60 else shown[:57] + "…"
+    return f"{label}: {shown}" if shown else label
+
+
+def summarize_result(name: str, content) -> str:
+    """도구 결과를 생각 풍선에 맞게 짧게: 글이면 앞부분, 이미지 포함 리스트면 '화면을 봤어요'."""
+    if isinstance(content, list):
+        texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        has_img = any(isinstance(b, dict) and b.get("type") in ("image_url", "image", "media") for b in content)
+        head = (" ".join(texts)).strip().replace("\n", " ")
+        head = head if len(head) <= 70 else head[:67] + "…"
+        return ("화면을 봤어요" + (f": {head}" if head else "")) if has_img else (head or "결과를 받았어요")
+    t = str(content).strip().replace("\n", " ")
+    if not t:
+        return "결과가 비어 있어요"
+    if t.startswith(("도구 오류", "오류", "경고")):
+        return ("⚠ " + t) if len(t) <= 90 else "⚠ " + t[:87] + "…"
+    return f"결과({len(t)}자): " + (t if len(t) <= 80 else t[:77] + "…")
 
 
 class AvatarAgent:
@@ -198,17 +248,20 @@ class AvatarAgent:
     def stream_reply(self, user_text: str,
                      on_segment: Callable[[Segment], None],
                      on_token: Optional[Callable[[str], None]] = None,
-                     attachments: Optional[List[dict]] = None) -> str:
+                     attachments: Optional[List[dict]] = None,
+                     on_thought: Optional[Callable[[str, str], None]] = None) -> str:
         """사용자 발화(+첨부 파일)를 보내고 스트리밍으로 답한다. on_segment 는 문장이 확정될 때마다 호출.
-        이미지/영상/오디오 첨부는 멀티모달로 직접 보내고, 그 밖의 파일은 AI 가 read_uploaded_file 도구로 읽는다."""
+        이미지/영상/오디오 첨부는 멀티모달로 직접 보내고, 그 밖의 파일은 AI 가 read_uploaded_file 도구로 읽는다.
+        on_thought(kind, text): ReAct 추론·도구 사용을 '생각 풍선'에 보여 주는 콜백. kind = think(추론) | act(도구 호출) | observe(도구 결과) | note(안내).
+        말(on_segment)과 완전히 분리돼 있어 TTS 로 읽히지 않는다."""
         self._cancel.clear()
         self._busy = True
         try:
-            return self._stream_reply(user_text, on_segment, on_token, attachments or [])
+            return self._stream_reply(user_text, on_segment, on_token, attachments or [], on_thought)
         finally:
             self._busy = False
 
-    def _stream_reply(self, user_text, on_segment, on_token, atts) -> str:
+    def _stream_reply(self, user_text, on_segment, on_token, atts, on_thought=None) -> str:
         self._wait_summary()                           # 요약 중이면 끝날 때까지 잠깐 대기(기록 꼬임 방지)
         cid = self.store.current_id                    # 이 응답이 속한 대화(응답 중 전환은 막혀 있다)
         first_text = user_text
@@ -217,10 +270,23 @@ class AvatarAgent:
         self._parser = StreamParser()
         spoken_all: List[str] = []
 
+        def thought(kind: str, text: str):
+            if on_thought and text:
+                try:
+                    on_thought(kind, text)
+                except Exception:
+                    pass                                   # 화면 표시 오류가 대화를 멈추게 하지 않는다
+
         def emit(seg: Segment):
+            if seg.kind == "think":                        # [think:...] 는 말하지 않고 생각 풍선에만
+                thought("think", seg.text)
+                return
             if seg.text:
                 spoken_all.append(seg.text)
             on_segment(seg)
+
+        recent_calls: List[str] = []                       # 같은 호출 반복 감지
+        hit_limit = True
 
         for _round in range(MAX_TOOL_ROUNDS + 1):
             msgs = [self.system] + self.chat.for_model()
@@ -241,18 +307,36 @@ class AvatarAgent:
             calls = getattr(final, "tool_calls", None) or []
             self.chat.add(AIMessage(content=final.content, tool_calls=calls))
             if not calls:
+                hit_limit = False
                 break
-            # 도구 실행 -> 결과를 돌려주고 모델이 이어서 말하게 한다
+            # 한 번에 여러 도구를 동시에 부를 수 있다. 모두 실행한 결과를 한꺼번에 돌려주고, 모델이 보고 또 부를 수 있다(연속 호출).
+            if len(calls) > 1:
+                thought("note", f"도구 {len(calls)}개를 한꺼번에 써요")
             for call in calls:
-                tool = self._tool_map.get(call["name"])
-                try:
-                    res = tool.invoke(call["args"]) if tool else f"알 수 없는 도구 {call['name']}"
-                except Exception as e:  # 잘못된 인자 등은 모델에게 알려주어 스스로 고치게 한다
-                    res = f"도구 오류: {e}"
+                if self._cancel.is_set():
+                    break
+                name, args = call["name"], call.get("args") or {}
+                thought("act", describe_call(name, args))
+                sig = name + "|" + repr(sorted(args.items()))
+                recent_calls.append(sig)
+                tool = self._tool_map.get(name)
+                if recent_calls[-REPEAT_LIMIT:] == [sig] * REPEAT_LIMIT and len(recent_calls) >= REPEAT_LIMIT:
+                    res = (f"경고: 같은 도구({name})를 같은 인자로 {REPEAT_LIMIT}번 연속 불렀어요. 같은 결과만 나와요. "
+                           "다른 도구나 다른 인자로 바꿔서 시도하거나, 지금까지 알아낸 것으로 사용자에게 답하세요.")
+                    thought("note", "같은 방법이 반복돼서 다른 방법을 찾아요")
+                else:
+                    try:
+                        res = tool.invoke(args) if tool else f"알 수 없는 도구 {name}"
+                    except Exception as e:  # 잘못된 인자 등은 모델에게 알려주어 스스로 고치게 한다
+                        res = f"도구 오류: {e}"
                 # 화면 조작 도구는 [텍스트, 이미지] 리스트를 돌려준다 -> Gemini 가 화면을 볼 수 있게 그대로 전달
                 content = res if isinstance(res, list) else str(res)
-                self.chat.add(ToolMessage(content=content, tool_call_id=call["id"], name=call["name"]))
+                thought("observe", summarize_result(name, content))
+                self.chat.add(ToolMessage(content=content, tool_call_id=call["id"], name=name))
                 self._trim_old_images()
+        if hit_limit and not self._cancel.is_set():
+            thought("note", f"도구를 {MAX_TOOL_ROUNDS}번 써서 여기서 마무리해요")
+            emit(Segment(text="여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요."))
 
         for seg in self._parser.flush():
             emit(seg)

@@ -33,6 +33,7 @@ import android.widget.Toast;
 import android.graphics.drawable.GradientDrawable;
 import com.live2d.demo.chat.Avatar;
 import com.live2d.demo.chat.ChatController;
+import com.live2d.demo.chat.StorageAccess;
 import com.live2d.demo.chat.VoiceInput;
 import com.live2d.demo.chat.tools.BrowserTools;
 import com.live2d.demo.chat.tools.SystemTools;
@@ -148,6 +149,12 @@ public class MainActivity extends Activity {
     private FrameLayout browserPanel;
     private FrameLayout rootLayout;
     private static final int REQ_MIC = 71;
+    private static final int REQ_PICK = 73;
+    private final java.util.List<org.json.JSONObject> pending = new java.util.ArrayList<>();   // 보낼 첨부 파일(아직 안 보냄)
+    private com.live2d.demo.chat.ThoughtCloudView thoughtView;   // ReAct 추론·도구 사용을 보여 주는 구름 모양 생각 풍선(말풍선과 별개)
+    private Runnable hideThoughtTask;
+    private LinearLayout chipRow;
+    private android.widget.HorizontalScrollView chipScroll;
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
 
@@ -167,10 +174,29 @@ public class MainActivity extends Activity {
         bp.topMargin = dp(48); bp.leftMargin = dp(20); bp.rightMargin = dp(20);
         root.addView(bubble, bp);
 
-        // 하단 입력줄
+        // 생각 풍선(구름): 말풍선은 머리 위 가운데, 생각 풍선은 그 아래 왼쪽에 놓아 서로 겹치지 않게 한다. 꼬리는 아바타(오른쪽)를 가리킨다.
+        thoughtView = new com.live2d.demo.chat.ThoughtCloudView(this);
+        thoughtView.setTailRight(true);
+        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        tp.topMargin = dp(150); tp.leftMargin = dp(8); tp.rightMargin = dp(90);
+        root.addView(thoughtView, tp);
+
+        // 하단: 첨부 칩 줄(비어 있으면 숨김) + 입력줄
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setBackgroundColor(0xB0000000);
+        chipScroll = new android.widget.HorizontalScrollView(this);
+        chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setPadding(dp(10), dp(8), dp(10), 0);
+        chipScroll.addView(chipRow);
+        chipScroll.setVisibility(View.GONE);
+        bottom.addView(chipScroll, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL); bar.setPadding(dp(10), dp(8), dp(10), dp(10));
-        bar.setBackgroundColor(0xB0000000);
+        bottom.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        Button attachBtn = new Button(this); attachBtn.setText("📎"); attachBtn.setAllCaps(false);
+        bar.addView(attachBtn, new LinearLayout.LayoutParams(dp(48), -2));
         input = new EditText(this);
         input.setHint("말을 걸어 보세요"); input.setHintTextColor(0xFF999999); input.setTextColor(0xFFFFFFFF);
         input.setSingleLine(true); input.setInputType(InputType.TYPE_CLASS_TEXT);
@@ -182,10 +208,14 @@ public class MainActivity extends Activity {
         bar.addView(micBtn, new LinearLayout.LayoutParams(dp(52), -2));
         sendBtn = new Button(this); sendBtn.setText("보내기"); sendBtn.setAllCaps(false);
         bar.addView(sendBtn, new LinearLayout.LayoutParams(-2, -2));
+        Button chatsBtn = new Button(this); chatsBtn.setText("💬"); chatsBtn.setAllCaps(false);
+        bar.addView(chatsBtn, new LinearLayout.LayoutParams(dp(48), -2));
         Button menu = new Button(this); menu.setText("⋮"); menu.setAllCaps(false);
         bar.addView(menu, new LinearLayout.LayoutParams(dp(44), -2));
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        root.addView(bar, barLp);
+        root.addView(bottom, barLp);
+        attachBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pickFiles(); } });
+        chatsBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openConversations(); } });
 
         sendBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { submit(); } });
         input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
@@ -204,6 +234,11 @@ public class MainActivity extends Activity {
                 public void hideBubble(long ms) { scheduleHideBubble(ms); }
                 public void setBusy(boolean b) { sendBtn.setEnabled(!b); sendBtn.setText(b ? "…" : "보내기"); }
                 public void notice(String m) { Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show(); }
+                public void showThought(String kind, String text) {
+                    if (hideThoughtTask != null) uiHandler.removeCallbacks(hideThoughtTask);
+                    thoughtView.add(kind, text);
+                }
+                public void endThoughts(long afterMs) { scheduleHideThought(afterMs); }
             }, avatar, prefs.getString("api_key", ""), "gemma-4-26b-a4b-it", browserHost(), systemInfo());
         } catch (Throwable e) {
             Toast.makeText(this, "채팅을 시작하지 못했어요: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -217,6 +252,8 @@ public class MainActivity extends Activity {
         else if (chat.restoredCount() > 0 || chat.hasSummary()) showBubbleText("다시 만나서 반가워요! 지난 대화를 기억하고 있어요.", false);
         else showBubbleText("안녕하세요! 말을 걸어 주세요.", false);
         if (chat.hasKey()) scheduleHideBubble(4000);
+        // 폰의 모든 파일 접근: 처음 한 번만 안내(메뉴에서 언제든 다시 열 수 있다)
+        uiHandler.postDelayed(new Runnable() { public void run() { StorageAccess.askOnce(MainActivity.this, prefs); } }, 1800);
     }
 
     private String readAsset(String name) throws java.io.IOException {
@@ -230,11 +267,17 @@ public class MainActivity extends Activity {
     private void submit() {
         if (chat == null) return;
         String t = input.getText().toString().trim();
-        if (t.isEmpty()) return;
+        if (t.isEmpty() && pending.isEmpty()) return;
+        if (t.equals("/새대화") || t.equals("/new")) { input.setText(""); if (chat.newConversation()) afterConversationChanged(); return; }
+        if (t.equals("/대화") || t.equals("/chats")) { input.setText(""); openConversations(); return; }
         input.setText("");
         InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
-        chat.ask(t);
+        java.util.List<org.json.JSONObject> atts = new java.util.ArrayList<>(pending);
+        pending.clear();
+        renderChips();
+        clearThoughts();                                   // 새 질문: 지난 생각은 지우고 새로 시작
+        chat.ask(t, atts);
     }
 
     private void showBubbleText(String text, boolean user) {
@@ -242,6 +285,17 @@ public class MainActivity extends Activity {
         bubble.setText(text);
         bubble.setTextColor(user ? 0xFF1A4D8F : 0xFF222222);
         bubble.setVisibility(View.VISIBLE);
+    }
+
+    private void clearThoughts() {
+        if (hideThoughtTask != null) uiHandler.removeCallbacks(hideThoughtTask);
+        if (thoughtView != null) thoughtView.clear();
+    }
+
+    private void scheduleHideThought(long ms) {
+        if (hideThoughtTask != null) uiHandler.removeCallbacks(hideThoughtTask);
+        hideThoughtTask = new Runnable() { public void run() { if (thoughtView != null) thoughtView.clear(); } };
+        uiHandler.postDelayed(hideThoughtTask, ms);
     }
 
     private void scheduleHideBubble(long ms) {
@@ -273,13 +327,105 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    // ---------------------------------------------------------------- 파일 첨부 / 대화 목록
+    private void pickFiles() {
+        if (chat == null) return;
+        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try { startActivityForResult(i, REQ_PICK); }
+        catch (Exception e) { Toast.makeText(this, "파일 선택기를 열 수 없어요.", Toast.LENGTH_SHORT).show(); }
+    }
+
+    @Override protected void onActivityResult(int req, int res, android.content.Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == StorageAccess.REQ_STORAGE) {
+            Toast.makeText(this, StorageAccess.hasAllFiles(this) ? "폰의 모든 파일에 접근할 수 있어요." : "허용하지 않았어요. 메뉴에서 언제든 다시 설정할 수 있어요.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (req != REQ_PICK || res != RESULT_OK || data == null || chat == null) return;
+        final java.util.List<android.net.Uri> uris = new java.util.ArrayList<>();
+        if (data.getClipData() != null) for (int k = 0; k < data.getClipData().getItemCount(); k++) uris.add(data.getClipData().getItemAt(k).getUri());
+        else if (data.getData() != null) uris.add(data.getData());
+        if (uris.isEmpty()) return;
+        Toast.makeText(this, "파일을 담는 중… (" + uris.size() + "개)", Toast.LENGTH_SHORT).show();
+        // 큰 영상은 복사에 시간이 걸리므로 화면을 막지 않게 백그라운드에서
+        new Thread(new Runnable() { public void run() {
+            for (final android.net.Uri u : uris) {
+                try (java.io.InputStream in = getContentResolver().openInputStream(u)) {
+                    final org.json.JSONObject att = chat.addUpload(in, displayName(u));
+                    uiHandler.post(new Runnable() { public void run() { pending.add(att); renderChips(); } });
+                } catch (final Exception e) {
+                    uiHandler.post(new Runnable() { public void run() { Toast.makeText(MainActivity.this, "담지 못했어요: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()), Toast.LENGTH_LONG).show(); } });
+                }
+            }
+        } }, "upload-copy").start();
+    }
+
+    private String displayName(android.net.Uri u) {
+        try (android.database.Cursor c = getContentResolver().query(u, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) { String n = c.getString(0); if (n != null && !n.isEmpty()) return n; }
+        } catch (Exception ignore) { }
+        String p = u.getLastPathSegment();
+        return p == null ? "file" : p.substring(p.lastIndexOf('/') + 1);
+    }
+
+    /** 보낼 첨부를 입력줄 위에 작은 카드(썸네일+이름+✕)로 보여 준다. 카드를 누르면 미리보기. */
+    private void renderChips() {
+        chipRow.removeAllViews();
+        if (pending.isEmpty()) { chipScroll.setVisibility(View.GONE); return; }
+        chipScroll.setVisibility(View.VISIBLE);
+        for (final org.json.JSONObject att : pending) {
+            LinearLayout c = new LinearLayout(this);
+            c.setOrientation(LinearLayout.VERTICAL);
+            c.setGravity(Gravity.CENTER_HORIZONTAL);
+            c.setPadding(dp(4), dp(4), dp(4), dp(4));
+            GradientDrawable g = new GradientDrawable(); g.setColor(0x33FFFFFF); g.setCornerRadius(dp(8)); c.setBackground(g);
+            android.widget.ImageView iv = new android.widget.ImageView(this);
+            iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            java.io.File t = chat.thumbnail(att);
+            android.graphics.Bitmap bm = t == null ? null : android.graphics.BitmapFactory.decodeFile(t.getAbsolutePath());
+            if (bm != null) iv.setImageBitmap(bm); else iv.setBackgroundColor(0xFF4A6FA5);
+            c.addView(iv, new LinearLayout.LayoutParams(dp(56), dp(56)));
+            TextView n = new TextView(this);
+            String nm = att.optString("name");
+            n.setText(nm.length() > 10 ? nm.substring(0, 9) + "…" : nm); n.setTextColor(0xFFDDE1F0); n.setTextSize(10f); n.setMaxLines(1);
+            c.addView(n);
+            TextView x = new TextView(this);
+            x.setText("✕ 빼기"); x.setTextColor(0xFFFF8A8A); x.setTextSize(10f);
+            c.addView(x);
+            c.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { com.live2d.demo.chat.ConversationsDialog.preview(MainActivity.this, att); } });
+            x.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pending.remove(att); renderChips(); } });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = dp(6);
+            chipRow.addView(c, lp);
+        }
+    }
+
+    private void openConversations() {
+        if (chat == null) return;
+        new com.live2d.demo.chat.ConversationsDialog(this, chat, new com.live2d.demo.chat.ConversationsDialog.OnChanged() {
+            public void run() { afterConversationChanged(); }
+        }).show();
+    }
+
+    /** 대화를 바꾸거나 새로 만든 뒤: 보낼 첨부를 비우고 알려 준다. */
+    private void afterConversationChanged() {
+        pending.clear();
+        renderChips();
+        showBubbleText("'" + chat.currentTitle() + "' 대화로 이동했어요.", false);
+        scheduleHideBubble(2500);
+    }
+
     private void showMenu() {
-        final String[] items = {"API 키 바꾸기", "대화 기억 초기화", "말 멈추기"};
+        final String[] items = {"API 키 바꾸기", "대화 기억 초기화", "말 멈추기", "폰의 모든 파일 접근 " + (StorageAccess.hasAllFiles(this) ? "(허용됨)" : "(허용 필요)")};
         new android.app.AlertDialog.Builder(this).setItems(items, new android.content.DialogInterface.OnClickListener() {
             public void onClick(android.content.DialogInterface d, int which) {
                 if (which == 0) askApiKey();
                 else if (which == 1 && chat != null) { chat.resetMemory(); Toast.makeText(MainActivity.this, "대화 기억을 초기화했어요.", Toast.LENGTH_SHORT).show(); }
                 else if (which == 2 && chat != null) chat.stopSpeaking();
+                else if (which == 3) StorageAccess.explainAndOpen(MainActivity.this);
             }
         }).show();
     }
@@ -288,7 +434,7 @@ public class MainActivity extends Activity {
     private void setupVoice() {
         voice = new VoiceInput(this, new VoiceInput.Callback() {
             public void onPartial(String text) { input.setText(text); input.setSelection(text.length()); }
-            public void onResult(String text) { input.setText(""); if (chat != null) { showBubbleText(text, true); chat.ask(text); } }
+            public void onResult(String text) { input.setText(""); if (chat != null) { clearThoughts(); showBubbleText(text, true); chat.ask(text); } }
             public void onError(String msg) { Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show(); }
             public void onStateChanged(boolean listening) { micBtn.setText(listening ? "⏺" : "🎤"); }
         });

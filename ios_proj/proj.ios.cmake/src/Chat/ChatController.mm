@@ -1,10 +1,13 @@
 #import "ChatController.h"
+#import "ReactText.h"
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #import "ChatStore.h"
 #import "GeminiClient.h"
 #import "StreamParser.h"
 #import "Tools.h"
+
+const int kChatMaxToolRounds = 40;
 
 @implementation ChatController {
     __weak id<ChatUi> _ui;
@@ -47,19 +50,18 @@
 - (BOOL)isBusy { return _busy; }
 - (void)resetMemory { [_store clear]; }
 
-static NSString *ToolLabel(NSString *name) {
-    if ([@[@"google_search", @"duckduckgo_search"] containsObject:name]) return @"검색하는 중…";
-    if ([name isEqualToString:@"wikipedia"]) return @"백과사전을 찾는 중…";
-    if ([name isEqualToString:@"arxiv"]) return @"논문을 찾는 중…";
-    if ([@[@"read_file", @"write_file", @"list_directory", @"file_search", @"copy_file", @"move_file", @"file_delete"] containsObject:name]) return @"파일을 다루는 중…";
-    if ([name isEqualToString:@"system_status"]) return @"폰 상태를 확인하는 중…";
-    return @"처리하는 중…";
-}
 
 - (void)onMain:(dispatch_block_t)b { if (NSThread.isMainThread) b(); else dispatch_async(dispatch_get_main_queue(), b); }
 
+/// 생각 풍선에 한 줄 추가(메인 스레드에서 UI 갱신).
+- (void)thought:(NSString *)text kind:(NSString *)kind {
+    if (text.length == 0) return;
+    [self onMain:^{ if (!self->_cancelled) [self->_ui showThought:text kind:kind]; }];
+}
+
 // 한 문장: 이 문장 시작 시점에 동작을 실행하고 말풍선에 이어 붙인다.
 - (void)enqueue:(ChatSegment *)s {
+    if (s.think) { [self thought:s.text kind:@"think"]; return; }       // [think:...] 는 말하지 않고 생각 풍선에만
     [self onMain:^{
         if (self->_cancelled) return;
         for (ChatAction *a in s.actions) [self->_avatar run:a];
@@ -107,13 +109,23 @@ static NSString *ToolLabel(NSString *name) {
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *result = nil, *error = nil;
-        BOOL ok = [client runWithTools:sys history:hist tools:tools maxRounds:10
+        BOOL ok = [client runWithTools:sys history:hist tools:tools maxRounds:kChatMaxToolRounds
             onToken:^(NSString *t) {
                 [full appendString:t];
                 for (ChatSegment *s in [parser feed:t]) [self enqueue:s];
             }
-            onToolStart:^(NSString *name) {
-                [self onMain:^{ [self->_ui showBubble:ToolLabel(name) user:NO]; }];
+            // 도구 사용은 말풍선이 아니라 생각 풍선(구름)에 한국어로 보여 준다
+            onToolStart:^(NSString *name, NSDictionary *args) { [self thought:[ReactText describeCall:name args:args] kind:@"act"]; }
+            onToolEnd:^(NSString *name, NSString *res) {
+                NSString *sum = [ReactText summarizeResult:name content:res];
+                if ([sum hasPrefix:@"⚠ "]) [self thought:[sum substringFromIndex:2] kind:@"warn"]; else [self thought:sum kind:@"observe"];
+            }
+            onNote:^(NSString *msg) {
+                [self thought:msg kind:@"note"];
+                if ([msg hasSuffix:@"여기서 마무리해요"]) {
+                    // 한도에 닿으면 조용히 끝내지 않고 지금까지 알아낸 것을 말하게 한다
+                    for (ChatSegment *s in [[StreamParser new] feedAll:@"여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요."]) [self enqueue:s];
+                }
             }
             result:&result error:&error];
         if (ok) for (ChatSegment *s in [parser flush]) [self enqueue:s];
@@ -126,6 +138,7 @@ static NSString *ToolLabel(NSString *name) {
 - (void)finishTurn:(NSString *)error reply:(NSString *)reply {
     _busy = NO;
     [_ui setBusy:NO];
+    [_ui endThoughtsAfter:7];                                          // 생각 풍선은 말풍선보다 오래 남겨 읽을 시간을 준다
     if (error) {
         [_ui notice:error];
         [_ui showBubble:error user:NO];

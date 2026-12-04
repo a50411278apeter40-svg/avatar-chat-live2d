@@ -9,6 +9,11 @@
     <!-- 음성인식 버튼 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- 파일 관리 도구가 폰의 모든 파일에 접근하도록: 안드로이드 11+ 는 '모든 파일 액세스'(설정 화면에서 허용), 10 이하는 저장공간 권한 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+
     <!-- 안드로이드 11+ : TextToSpeech 가 설치된 음성 엔진을 찾으려면 필요 -->
     <queries>
         <intent>
@@ -22,6 +27,7 @@
 
     <application
         android:allowBackup="true"
+        android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -39,6 +45,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- 올린 파일을 다른 앱으로 열기 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

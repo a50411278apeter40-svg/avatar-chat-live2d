@@ -91,7 +91,14 @@ _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, as
         ast.USub: operator.neg, ast.UAdd: operator.pos}
 _FUNCS = {n: getattr(math, n) for n in ("sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "log", "log10", "log2", "exp",
                                           "floor", "ceil", "factorial", "gcd", "radians", "degrees", "fabs", "comb", "perm")}
-_FUNCS.update({"abs": abs, "round": round, "min": min, "max": max, "sum": sum})
+def _sum_args(*a):
+    """sum(1,2,3) 처럼 값을 여러 개 받는다(파이썬 내장 sum 은 리스트 하나만 받아 '3 given' 오류가 났다). sum([1,2,3]) 도 된다."""
+    if len(a) == 1 and isinstance(a[0], (list, tuple)):
+        a = tuple(a[0])
+    return sum(a)
+
+
+_FUNCS.update({"abs": abs, "round": round, "min": min, "max": max, "sum": _sum_args})
 _CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
 

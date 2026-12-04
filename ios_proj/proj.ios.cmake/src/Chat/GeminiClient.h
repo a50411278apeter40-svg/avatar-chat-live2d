@@ -14,15 +14,23 @@
 @property (nonatomic, copy) NSString *baseUrl;
 - (instancetype)initWithKey:(NSString *)key model:(NSString *)model;
 - (void)cancel;
-/// 도구 호출 루프. 블로킹 호출이므로 백그라운드 스레드에서 부른다. 실패하면 NO + error(사용자에게 보일 수 있는 한국어).
+/// 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지).
+extern const int kReactRepeatLimit;
+
+/// 도구 호출 루프(ReAct: 생각 → 도구 → 관찰을 maxRounds 번까지 이어 간다). 한 응답에서 도구를 여러 개 동시에 불러도 모두 실행해 한꺼번에 돌려준다.
+/// 블로킹 호출이므로 백그라운드 스레드에서 부른다. 실패하면 NO + error(사용자에게 보일 수 있는 한국어).
+/// onToolStart(name, args) / onToolEnd(name, result): 생각 풍선에 '행동·관찰' 을 보여 주기 위한 콜백.
+/// onNote(message): 도구를 여러 개 동시에 쓸 때, 같은 호출이 반복될 때, 횟수 한도에 닿았을 때의 안내.
 - (BOOL)runWithTools:(NSString *)systemPrompt
              history:(NSMutableArray<GeminiMessage *> *)history
                tools:(NSArray<id<ChatTool>> *)tools
            maxRounds:(int)maxRounds
              onToken:(void (^)(NSString *token))onToken
-           onToolStart:(void (^)(NSString *name))onToolStart
-               result:(NSString **)result
-                error:(NSString **)error;
+         onToolStart:(void (^)(NSString *name, NSDictionary *args))onToolStart
+           onToolEnd:(void (^)(NSString *name, NSString *result))onToolEnd
+              onNote:(void (^)(NSString *message))onNote
+              result:(NSString **)result
+               error:(NSString **)error;
 /// 도구 없이 한 번 스트리밍(요약용). 전체 텍스트를 돌려준다.
 - (NSString *)streamPlain:(NSString *)systemPrompt history:(NSArray<GeminiMessage *> *)history error:(NSString **)error;
 + (NSString *)friendlyErrorForCode:(NSInteger)code body:(NSData *)body;

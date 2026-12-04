@@ -25,6 +25,8 @@ public class GeminiClient {
         public final String text;
         /** 있으면 text 대신 이 파트 배열을 그대로 보낸다(함수 호출/응답, thoughtSignature 등 원본 보존). */
         public final JSONArray rawParts;
+        /** 이 메시지에 올린 파일의 메타(이름·경로·종류·크기). 모델에 보낼 때 ChatStore 가 파트로 바꾼다. */
+        public final java.util.List<JSONObject> atts = new java.util.ArrayList<>();
         public Message(String role, String text) { this.role = role; this.text = text; this.rawParts = null; }
         public Message(String role, JSONArray rawParts) { this.role = role; this.text = ""; this.rawParts = rawParts; }
     }
@@ -288,6 +290,7 @@ public class GeminiClient {
         StringBuilder all = new StringBuilder();
         java.util.Map<String, Tool> byName = new java.util.HashMap<>();
         for (Tool t : tools) byName.put(t.name(), t);
+        java.util.List<String> recent = new java.util.ArrayList<>();        // 같은 호출 반복 감지
         for (int round = 0; round < maxRounds; round++) {
             Turn turn = streamTurn(systemPrompt, history, tools, l);
             all.append(turn.text);
@@ -295,13 +298,24 @@ public class GeminiClient {
             // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가
             history.add(new Message("model", turn.modelParts));
             JSONArray responses = new JSONArray();
+            // 한 번에 여러 도구를 동시에 부를 수 있다. 모두 실행한 결과를 한꺼번에 돌려주고, 모델이 보고 또 부를 수 있다(연속 호출).
+            if (turn.calls.size() > 1 && obs != null) obs.onNote("도구 " + turn.calls.size() + "개를 한꺼번에 써요");
             for (JSONObject fc : turn.calls) {
+                if (cancelled) break;
                 String name = fc.optString("name");
                 JSONObject args = fc.optJSONObject("args"); if (args == null) args = new JSONObject();
                 if (obs != null) obs.onToolStart(name, args);
+                String sig = name + "|" + args.toString();
+                recent.add(sig);
                 String result;
                 Tool t = byName.get(name);
-                if (t == null) result = "오류: 알 수 없는 도구 '" + name + "'";
+                boolean repeated = recent.size() >= REPEAT_LIMIT;
+                for (int k = 1; repeated && k <= REPEAT_LIMIT; k++) if (!recent.get(recent.size() - k).equals(sig)) repeated = false;
+                if (repeated) {
+                    result = "경고: 같은 도구(" + name + ")를 같은 인자로 " + REPEAT_LIMIT + "번 연속 불렀어요. 같은 결과만 나와요. "
+                            + "다른 도구나 다른 인자로 바꿔서 시도하거나, 지금까지 알아낸 것으로 사용자에게 답하세요.";
+                    if (obs != null) obs.onNote("같은 방법이 반복돼서 다른 방법을 찾아요");
+                } else if (t == null) result = "오류: 알 수 없는 도구 '" + name + "'";
                 else {
                     try { result = t.run(args); }
                     catch (Throwable e) { result = "오류: " + e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage()); }
@@ -318,6 +332,7 @@ public class GeminiClient {
             }
             history.add(new Message("user", responses));
             if (cancelled) break;
+            if (round == maxRounds - 1 && obs != null) obs.onNote("도구를 " + maxRounds + "번 써서 여기서 마무리해요");
         }
         return all.toString();
     }
@@ -325,7 +340,12 @@ public class GeminiClient {
     public interface ToolObserver {
         void onToolStart(String name, JSONObject args);
         void onToolEnd(String name, String result);
+        /** ReAct 안내: 도구를 여러 개 동시에 쓸 때, 같은 호출이 반복될 때, 횟수 한도에 닿았을 때. */
+        void onNote(String message);
     }
+
+    /** 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지). */
+    public static final int REPEAT_LIMIT = 3;
 
     static String friendlyError(int code, String body) {
         String msg = "";

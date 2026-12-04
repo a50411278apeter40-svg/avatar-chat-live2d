@@ -114,6 +114,9 @@ add_library(ChatKit STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ChatStore.mm
   ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ChatController.mm
   ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ChatOverlay.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ReactText.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/CloudShape.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/ThoughtCloudView.mm
 )
 target_include_directories(ChatKit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat)
 # 챗봇 계층은 Live2D/Cubism 헤더를 전혀 쓰지 않는다(모델 연결은 앱이 넘겨 주는 블록으로만 한다). Foundation/UIKit 만 필요하다.

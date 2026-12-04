@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 올린 파일을 다른 앱(갤러리·문서 뷰어 등)으로 열 때 쓰는 공유 경로: 앱 전용 폴더 안의 history/ 만 공개 -->
+<paths>
+    <files-path name="history" path="history/" />
+</paths>

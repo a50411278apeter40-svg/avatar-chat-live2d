@@ -9,12 +9,15 @@
 @end
 
 @interface ChatSegment : NSObject
-@property (nonatomic, copy) NSString *text;
+@property (nonatomic, copy) NSString *text;                  // 말이면 TTS·말풍선에 쓸 문장, 생각이면 생각 풍선에 쓸 글
 @property (nonatomic, strong) NSArray<ChatAction *> *actions;
+@property (nonatomic) BOOL think;                            // YES 면 ReAct 추론('[think:...]') — 말하지 않고 생각 풍선에만 보인다
 @end
 
 @interface StreamParser : NSObject
 - (NSArray<ChatSegment *> *)feed:(NSString *)chunk;
 - (NSArray<ChatSegment *> *)flush;
+/// 문자열 전체를 한 번에 넣고 남은 것까지 모두 꺼낸다(고정 문구 처리용).
+- (NSArray<ChatSegment *> *)feedAll:(NSString *)text;
 + (NSString *)stripTags:(NSString *)s;
 @end
