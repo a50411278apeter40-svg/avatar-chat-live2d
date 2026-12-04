@@ -29,6 +29,48 @@ _HANGUL = re.compile(r"[가-힣]")
 _LATIN = re.compile(r"[A-Za-z]")
 
 
+# ---------------------------------------------------------------- 사람 같은 말투: 소리 전용 글 변환
+_ALLOWED_VOICE_TAGS = ("laugh", "breath", "sigh")
+_VOICE_TAG_RE = re.compile(r"<\s*(/?)\s*([A-Za-z]+)\s*/?>")
+_LAUGH_RE = re.compile(r"(?:(?<![가-힣A-Za-z])(?:[ㅋㅎ]{2,}|(?:하){2,}|(?:호){2,}|(?:헤){2,}|(?:히){2,}|(?:크){2,}|(?:큭){1,})(?![가-힣A-Za-z]))")
+_SIGH_RE = re.compile(r"(?<![가-힣])(?:후|휴|하)(?:\.{2,}|…)")
+_HESITATE_RE = re.compile(r"(?<![가-힣])(음|으음|흠|글쎄|그게|저기|어)(?:\.{2,}|…)\s*")
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]")
+
+
+def voice_text(text: str) -> str:
+    """합성기로 보낼 글만 사람답게 다듬는다(말풍선에 보이는 글은 바꾸지 않는다).
+
+    - 웃음 표현(ㅋㅋ·ㅎㅎ·하하·호호)은 <laugh>, 한숨(후... 휴...)은 <sigh>, 망설임(음... 흠...)은 앞에 <breath> 를 붙인다.
+    - 이모지·마크다운 기호(*, `, #)·모르는 꺾쇠 태그는 읽지 않도록 지운다.
+    - 태그는 한 문장에 최대 1개만 둔다(많으면 부자연스럽다).
+    """
+    t = text or ""
+    # 모델이 직접 쓴 꺾쇠 태그: 허용된 것만 남기고 나머지는 지운다
+    def _keep(m: "re.Match") -> str:
+        name = m.group(2).lower()                      # <LAUGH> 도 모델이 아는 <laugh> 로 맞춘다
+        return f"<{name}>" if (name in _ALLOWED_VOICE_TAGS and not m.group(1)) else ""
+    t = _VOICE_TAG_RE.sub(_keep, t)
+    t = _EMOJI_RE.sub("", t)
+    t = re.sub(r"[*`#_~]+", "", t)
+    t = re.sub(r"\[[^\]]*\]", "", t)                    # 남은 대괄호 태그([expr:..] 등)는 읽지 않는다
+    if not any(f"<{x}>" in t for x in _ALLOWED_VOICE_TAGS):
+        t2 = _LAUGH_RE.sub(" <laugh> ", t, count=1)
+        if t2 != t:
+            t = _LAUGH_RE.sub(" ", t2)                       # 남은 웃음 글자(ㅋㅋㅋ 등)는 "크크크"로 읽히니 지운다
+        else:
+            t2 = _SIGH_RE.sub("<sigh> ", t, count=1)
+            if t2 != t: t = t2
+            else: t = _HESITATE_RE.sub(lambda m: "<breath> " + m.group(1) + ", ", t, count=1)
+    # 같은 태그가 여러 번이면 첫 번째만
+    seen = set()
+    def _once(m: "re.Match") -> str:
+        if m.group(0) in seen: return ""
+        seen.add(m.group(0)); return m.group(0)
+    t = re.sub(r"<(?:laugh|breath|sigh)>", _once, t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 @dataclass
 class SpokenClip:
     text: str
@@ -75,6 +117,8 @@ class SupertonicEngine:
     """
 
     SAMPLE_RATE_OUT = 44100          # 모델 출력
+    STEPS = 8                        # 디노이징 단계(기본 8). 올리면 선명하지만 느려진다(1코어 기준 16단계는 실시간의 1.3배)
+    SPEED = 1.0                      # 기본 1.05 는 약간 빠른 편이라 대화 속도에 맞게 살짝 늦춘다
     def __init__(self, voice_name: str = "F1"):
         self.voice_name = voice_name
         self._tts = None
@@ -122,7 +166,11 @@ class SupertonicEngine:
             return None
         self.last_error = None
         try:
-            wav, _dur = self._tts.synthesize(text, voice_style=self._style, lang="ko")
+            spoken = voice_text(text)                       # 소리만 사람답게 다듬는다(말풍선 글은 그대로)
+            if not spoken:
+                self.last_error = "supertonic: 읽을 글이 없음"
+                return None
+            wav, _dur = self._tts.synthesize(spoken, voice_style=self._style, total_steps=self.STEPS, speed=self.SPEED, lang="ko")
         except Exception as e:
             self.last_error = f"supertonic 합성 실패: {type(e).__name__}: {e}"
             return None

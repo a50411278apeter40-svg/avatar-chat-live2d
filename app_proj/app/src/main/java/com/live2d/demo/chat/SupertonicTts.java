@@ -216,17 +216,73 @@ public class SupertonicTts {
         return r;
     }
 
+
+    // ---------------------------------------------------------------- 사람 같은 말투: 소리 전용 글 변환 (exe 의 tts.voice_text 와 같은 규칙)
+    private static final java.util.regex.Pattern VOICE_TAG = java.util.regex.Pattern.compile("<\\s*(/?)\\s*([A-Za-z]+)\\s*/?>");
+    private static final java.util.regex.Pattern LAUGH = java.util.regex.Pattern.compile(
+            "(?<![가-힣A-Za-z])(?:[ㅋㅎ]{2,}|(?:하){2,}|(?:호){2,}|(?:헤){2,}|(?:히){2,}|(?:크){2,}|(?:큭){1,})(?![가-힣A-Za-z])");
+    private static final java.util.regex.Pattern SIGH = java.util.regex.Pattern.compile("(?<![가-힣])(?:후|휴|하)(?:\\.{2,}|…)");
+    private static final java.util.regex.Pattern HESITATE = java.util.regex.Pattern.compile("(?<![가-힣])(음|으음|흠|글쎄|그게|저기|어)(?:\\.{2,}|…)\\s*");
+    private static final java.util.regex.Pattern EMOJI = java.util.regex.Pattern.compile("[\\x{1F000}-\\x{1FAFF}\\x{2600}-\\x{27BF}\\x{FE0F}\\x{200D}]");
+
+    /** 합성기로 보낼 글만 사람답게 다듬는다(말풍선 글은 바꾸지 않는다). 웃음·한숨·망설임은 &lt;laugh&gt;&lt;sigh&gt;&lt;breath&gt; 로, 이모지·마크다운·모르는 태그는 지운다. 태그는 한 문장에 1개만. */
+    static String voiceText(String text) {
+        String t = text == null ? "" : text;
+        java.util.regex.Matcher m = VOICE_TAG.matcher(t);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String name = m.group(2).toLowerCase(java.util.Locale.ROOT);
+            boolean ok = m.group(1).isEmpty() && (name.equals("laugh") || name.equals("breath") || name.equals("sigh"));
+            m.appendReplacement(sb, ok ? java.util.regex.Matcher.quoteReplacement("<" + name + ">") : "");
+        }
+        m.appendTail(sb);
+        t = sb.toString();
+        t = EMOJI.matcher(t).replaceAll("");
+        t = t.replaceAll("[*`#_~]+", "");
+        t = t.replaceAll("\\[[^\\]]*\\]", "");
+        if (!(t.contains("<laugh>") || t.contains("<breath>") || t.contains("<sigh>"))) {
+            java.util.regex.Matcher lm = LAUGH.matcher(t);
+            if (lm.find()) {
+                t = lm.replaceFirst(" <laugh> ");
+                t = LAUGH.matcher(t).replaceAll(" ");             // 남은 웃음 글자(ㅋㅋㅋ 등)는 "크크크"로 읽히니 지운다
+            } else {
+                java.util.regex.Matcher sm = SIGH.matcher(t);
+                if (sm.find()) t = sm.replaceFirst("<sigh> ");
+                else {
+                    java.util.regex.Matcher hm = HESITATE.matcher(t);
+                    if (hm.find()) t = hm.replaceFirst(java.util.regex.Matcher.quoteReplacement("<breath> " + hm.group(1) + ", "));
+                }
+            }
+        }
+        // 같은 태그가 여러 번이면 첫 번째만
+        java.util.regex.Matcher om = java.util.regex.Pattern.compile("<(?:laugh|breath|sigh)>").matcher(t);
+        StringBuffer ob = new StringBuffer(); java.util.HashSet<String> seen = new java.util.HashSet<>();
+        while (om.find()) om.appendReplacement(ob, seen.add(om.group()) ? java.util.regex.Matcher.quoteReplacement(om.group()) : "");
+        om.appendTail(ob);
+        return ob.toString().replaceAll("\\s+", " ").trim();
+    }
+
     /** exe 판과 같은 전처리(간략): NFKD 정규화, 지원하지 않는 문자 제거, 언어 토큰 부착. */
     private String preprocess(String text, String lang) {
-        String t = Normalizer.normalize(text, Normalizer.Form.NFKD);
+        // 허용 표현 태그(<laugh>·<breath>·<sigh>)는 NFKD 와 문자 필터를 거치지 않게 자리표시자로 빼 두었다가 되돌린다(모델이 태그를 소리로 낸다).
+        String vt = voiceText(text);
+        java.util.ArrayList<String> tags = new java.util.ArrayList<>();
+        java.util.regex.Matcher tm = java.util.regex.Pattern.compile("<(?:laugh|breath|sigh)>").matcher(vt);
+        StringBuffer hold = new StringBuffer();
+        while (tm.find()) { tags.add(tm.group()); tm.appendReplacement(hold, "\u0001" + (tags.size() - 1) + "\u0002"); }
+        tm.appendTail(hold);
+        String t = Normalizer.normalize(hold.toString(), Normalizer.Form.NFKD);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < t.length(); i++) {
             char c = t.charAt(i);
+            if (c == '\u0001' || c == '\u0002' || (c >= '0' && c <= '9' && sb.length() > 0 && sb.charAt(sb.length() - 1) == '\u0001')) { sb.append(c); continue; }
             if (c == '<' || c == '>') continue;
             if (c < 0x10000 && indexer != null && indexer[c] >= 0) sb.append(c);
             else if (Character.isWhitespace(c)) sb.append(' ');
         }
-        String s = sb.toString().replaceAll("\\s+", " ").trim();
+        String s = sb.toString();
+        for (int i = 0; i < tags.size(); i++) s = s.replace("\u0001" + i + "\u0002", tags.get(i));
+        s = s.replaceAll("\\s+", " ").trim();
         if (s.isEmpty()) return "";
         if (!s.matches(".*[.!?。？！]$")) s = s + ".";
         return "<" + lang + ">" + s + "</" + lang + ">";
