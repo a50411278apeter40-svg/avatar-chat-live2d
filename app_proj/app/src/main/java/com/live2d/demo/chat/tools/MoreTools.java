@@ -604,39 +604,41 @@ public final class MoreTools {
         for (int i = 0; i < w.length; i += 2) WMO.put((Integer) w[i], (String) w[i + 1]);
     }
 
+    /** Nominatim JSON → {이름, 위도, 경도}. 못 찾으면 null. (네트워크와 분리해 같은 입력으로 시험할 수 있다) */
+    static Object[] parseNominatim(String body) throws Exception {
+        JSONArray j = new JSONArray(body);
+        if (j.length() == 0) return null;
+        JSONObject o = j.getJSONObject(0);
+        return new Object[]{o.getString("display_name").split(",")[0].trim(), Double.parseDouble(o.getString("lat")), Double.parseDouble(o.getString("lon"))};
+    }
+
+    /** Open-Meteo 지오코딩 JSON → {이름, 위도, 경도}. 못 찾으면 null. */
+    static Object[] parseOpenMeteoGeo(String body) throws Exception {
+        JSONArray res = new JSONObject(body).optJSONArray("results");
+        if (res == null || res.length() == 0) return null;
+        JSONObject x = res.getJSONObject(0);
+        return new Object[]{x.getString("name"), x.getDouble("latitude"), x.getDouble("longitude")};
+    }
+
     static double[] geocode(String place, String[] nameOut) throws Exception {
         try {   // 한글 지명은 Open-Meteo 지오코딩이 못 찾으므로 OSM Nominatim 을 먼저 쓴다
             Http.Resp r = Http.get("https://nominatim.openstreetmap.org/search?q=" + Http.enc(place) + "&format=json&limit=1&accept-language=ko", Http.UA_DESKTOP, null, 12000);
-            JSONArray j = new JSONArray(r.body);
-            if (j.length() > 0) {
-                JSONObject o = j.getJSONObject(0);
-                nameOut[0] = o.getString("display_name").split(",")[0].trim();
-                return new double[]{Double.parseDouble(o.getString("lat")), Double.parseDouble(o.getString("lon"))};
-            }
+            Object[] g = parseNominatim(r.body);
+            if (g != null) { nameOut[0] = (String) g[0]; return new double[]{(Double) g[1], (Double) g[2]}; }
         } catch (Exception ignore) { }
         Http.Resp r = Http.get("https://geocoding-api.open-meteo.com/v1/search?name=" + Http.enc(place) + "&count=1&language=ko", Http.UA_DESKTOP, null, 12000);
-        JSONObject o = new JSONObject(r.body);
-        JSONArray res = o.optJSONArray("results");
-        if (res != null && res.length() > 0) {
-            JSONObject x = res.getJSONObject(0);
-            nameOut[0] = x.getString("name");
-            return new double[]{x.getDouble("latitude"), x.getDouble("longitude")};
-        }
-        return null;
+        Object[] g = parseOpenMeteoGeo(r.body);
+        if (g == null) return null;
+        nameOut[0] = (String) g[0];
+        return new double[]{(Double) g[1], (Double) g[2]};
     }
 
-    static String weatherReport(String place, int days) throws Exception {
-        String[] name = {place};
-        double[] ll = geocode(place, name);
-        if (ll == null) return "오류: '" + place + "' 위치를 찾지 못했어요. 도시 이름을 더 정확히 알려 주세요.";
-        days = Math.max(1, Math.min(days <= 0 ? 3 : days, 7));
-        String url = "https://api.open-meteo.com/v1/forecast?latitude=" + ll[0] + "&longitude=" + ll[1] + "&timezone=auto&forecast_days=" + days
-                + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,precipitation"
-                + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max";
-        JSONObject w = new JSONObject(Http.get(url, Http.UA_DESKTOP, null, 15000).body);
+    /** Open-Meteo 예보 JSON → 보고서 글. (네트워크와 분리해 같은 입력으로 시험할 수 있다) */
+    static String weatherText(String name, String json) throws Exception {
+        JSONObject w = new JSONObject(json);
         JSONObject c = w.getJSONObject("current"), d = w.getJSONObject("daily");
         StringBuilder sb = new StringBuilder();
-        sb.append("[").append(name[0]).append("] 지금: ").append(WMO.getOrDefault(c.getInt("weather_code"), "알 수 없음")).append(", ")
+        sb.append("[").append(name).append("] 지금: ").append(WMO.getOrDefault(c.getInt("weather_code"), "알 수 없음")).append(", ")
                 .append(c.get("temperature_2m")).append("°C (체감 ").append(c.get("apparent_temperature")).append("°C), 습도 ")
                 .append(c.get("relative_humidity_2m")).append("%, 바람 ").append(c.get("wind_speed_10m")).append("km/h, 강수 ").append(c.get("precipitation")).append("mm");
         JSONArray time = d.getJSONArray("time"), code = d.getJSONArray("weather_code"), tmin = d.getJSONArray("temperature_2m_min"),
@@ -647,11 +649,19 @@ public final class MoreTools {
         return sb.toString();
     }
 
-    static String fetchPageText(String url, int maxChars) throws Exception {
-        if (!url.matches("^https?://.*")) url = "https://" + url;
-        Http.Resp r = Http.get(url, Http.UA_DESKTOP, null, 20000);
-        if (r.code != 200) return "오류: 페이지 응답 " + r.code;
-        String html = r.body;
+    static String weatherReport(String place, int days) throws Exception {
+        String[] name = {place};
+        double[] ll = geocode(place, name);
+        if (ll == null) return "오류: '" + place + "' 위치를 찾지 못했어요. 도시 이름을 더 정확히 알려 주세요.";
+        days = Math.max(1, Math.min(days <= 0 ? 3 : days, 7));
+        String url = "https://api.open-meteo.com/v1/forecast?latitude=" + ll[0] + "&longitude=" + ll[1] + "&timezone=auto&forecast_days=" + days
+                + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,precipitation"
+                + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max";
+        return weatherText(name[0], Http.get(url, Http.UA_DESKTOP, null, 15000).body);
+    }
+
+    /** 웹페이지 HTML → "[제목] 주소\n본문". (네트워크와 분리해 같은 입력으로 시험할 수 있다) */
+    static String pageText(String html, String finalUrl, int maxChars) {
         Matcher tm = Pattern.compile("(?is)<title[^>]*>(.*?)</title>").matcher(html);
         String title = tm.find() ? Http.stripTags(tm.group(1)) : "";
         String body = html.replaceAll("(?is)<(script|style|noscript|nav|footer|header|aside|form|iframe)[^>]*>.*?</\\1>", " ");
@@ -659,7 +669,23 @@ public final class MoreTools {
         if (am.find()) body = am.group(2);
         String text = FileReaderBridge.cleanText(body);
         maxChars = Math.max(500, Math.min(maxChars, 20000));
-        return "[" + title + "] " + r.finalUrl + "\n" + (text.length() > maxChars ? text.substring(0, maxChars) + "\n...(잘림)" : text);
+        return "[" + title + "] " + finalUrl + "\n" + (text.length() > maxChars ? text.substring(0, maxChars) + "\n...(잘림)" : text);
+    }
+
+    static String fetchPageText(String url, int maxChars) throws Exception {
+        if (!url.matches("^https?://.*")) url = "https://" + url;
+        Http.Resp r = Http.get(url, Http.UA_DESKTOP, null, 20000);
+        if (r.code != 200) return "오류: 페이지 응답 " + r.code;
+        return pageText(r.body, r.finalUrl, maxChars);
+    }
+
+    /** 구글 번역 JSON → "[감지언어 -> 도착언어] 번역문". (네트워크와 분리해 같은 입력으로 시험할 수 있다) */
+    static String parseTranslate(String body, String to) throws Exception {
+        JSONArray j = new JSONArray(body);
+        JSONArray segs = j.getJSONArray(0);
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < segs.length(); i++) { JSONArray s = segs.optJSONArray(i); if (s != null && !s.isNull(0)) out.append(s.getString(0)); }
+        return "[" + j.optString(2, "?") + " -> " + to + "] " + out;
     }
 
     static String translate(String text, String to, String source) throws Exception {
@@ -667,11 +693,7 @@ public final class MoreTools {
         Http.Resp r = Http.get("https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + Http.enc(source) + "&tl=" + Http.enc(to) + "&dt=t&q=" + Http.enc(text),
                 Http.UA_DESKTOP, null, 15000);
         if (r.code != 200) return "오류: 번역 서비스 응답 " + r.code;
-        JSONArray j = new JSONArray(r.body);
-        JSONArray segs = j.getJSONArray(0);
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < segs.length(); i++) { JSONArray s = segs.optJSONArray(i); if (s != null && !s.isNull(0)) out.append(s.getString(0)); }
-        return "[" + j.optString(2, "?") + " -> " + to + "] " + out;
+        return parseTranslate(r.body, to);
     }
 
     /** 태그를 떼고 줄바꿈을 정리한다(FileReader.stripTags 는 패키지 전용이라 여기서 같은 규칙으로 구현). */

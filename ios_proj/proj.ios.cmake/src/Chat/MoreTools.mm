@@ -30,6 +30,10 @@ static double Dbl(NSDictionary *a, NSString *k, double def) {
     }
     return def;
 }
+static NSString *RE(NSString *s, NSString *pat, NSString *rep, NSRegularExpressionOptions o) {
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pat options:o error:nil];
+    return re ? [re stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:rep] : s;
+}
 static NSString *Trim(NSString *s) { return [s ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 
 #pragma mark - 순서 보존 JSON (파이썬 json.dumps(ensure_ascii=False) 와 같은 출력, 숫자는 입력 글자 그대로)
@@ -186,6 +190,128 @@ static void OJWrite(NSMutableString *sb, id v, int ind, int lvl) {
 }
 
 #pragma mark - MoreTools
+
+
+#pragma mark - 네트워크 응답 파서 (순수 함수: 자바와 같은 입력으로 대조 시험한다)
+
+/// 순서 보존·숫자 원문 보존 파서로 JSON 을 읽는다(실패하면 nil). 날씨 숫자 '22.0' 을 '22' 로 바꾸지 않으려고 NSJSONSerialization 대신 쓴다.
+static id OJParse(NSString *text) {
+    OJParser *p = [OJParser new]; p->s = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @""; p->i = 0;
+    id v = [p value];
+    if (!v || p->err) return nil;
+    return v;
+}
+static id OJGet(id obj, NSString *key) {
+    if (![obj isKindOfClass:OJObj.class]) return nil;
+    OJObj *o = obj; NSUInteger i = [o.keys indexOfObject:key];
+    return i == NSNotFound ? nil : o.vals[i];
+}
+/// 자바 org.json 이 숫자를 글자로 낼 때와 같게: 지수(e/E)가 없으면 원문 그대로, 있으면 BigDecimal.toString() 규칙으로 바꾼다.
+/// BigDecimal.toString: 값 = unscaled × 10^-scale, adjusted = -scale + (자릿수-1). scale>=0 이고 adjusted>=-6 이면 일반 표기, 아니면 d.dddE±n.
+static NSString *JavaNumText(NSString *raw) {
+    // org.json 은 값이 음수 영(-0, -0.00, -0.0E3 …)이면 Double -0.0 으로 다뤄 "-0.0" 으로 낸다
+    if ([raw hasPrefix:@"-"]) {
+        BOOL allZero = YES;
+        for (NSUInteger q = 1; q < raw.length; q++) { unichar ch = [raw characterAtIndex:q]; if (ch == 'e' || ch == 'E') break; if (ch >= '1' && ch <= '9') { allZero = NO; break; } }
+        if (allZero) return @"-0.0";
+    }
+    NSRange e = [raw rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"eE"]];
+    if (e.location == NSNotFound) return raw;
+    NSString *mant = [raw substringToIndex:e.location];
+    long long ex = [[raw substringFromIndex:e.location + 1] longLongValue];
+    BOOL neg = [mant hasPrefix:@"-"];
+    if (neg || [mant hasPrefix:@"+"]) mant = [mant substringFromIndex:1];
+    NSRange dot = [mant rangeOfString:@"."];
+    NSString *digits = dot.location == NSNotFound ? mant : [[mant substringToIndex:dot.location] stringByAppendingString:[mant substringFromIndex:dot.location + 1]];
+    long long scale = (dot.location == NSNotFound ? 0 : (long long)(mant.length - dot.location - 1)) - ex;
+    // 앞의 0 제거(BigDecimal 의 unscaled 값). 모두 0 이면 "0"
+    NSUInteger k = 0; while (k + 1 < digits.length && [digits characterAtIndex:k] == '0') k++;
+    digits = [digits substringFromIndex:k];
+    if (digits.length == 0) digits = @"0";
+    long long adjusted = -scale + ((long long)digits.length - 1);
+    NSString *sign = neg ? @"-" : @"";
+    if (scale >= 0 && adjusted >= -6) {
+        if (scale == 0) return [sign stringByAppendingString:digits];
+        if ((long long)digits.length > scale) {
+            NSUInteger ip = digits.length - (NSUInteger)scale;
+            return [NSString stringWithFormat:@"%@%@.%@", sign, [digits substringToIndex:ip], [digits substringFromIndex:ip]];
+        }
+        NSMutableString *z = [NSMutableString string];
+        for (long long q = 0; q < scale - (long long)digits.length; q++) [z appendString:@"0"];
+        return [NSString stringWithFormat:@"%@0.%@%@", sign, z, digits];
+    }
+    NSString *m = digits.length > 1 ? [NSString stringWithFormat:@"%@.%@", [digits substringToIndex:1], [digits substringFromIndex:1]] : digits;
+    return [NSString stringWithFormat:@"%@%@E%@%lld", sign, m, adjusted >= 0 ? @"+" : @"", adjusted];
+}
+
+/// 자바 String.valueOf(JSONObject.get(k)) 와 같은 글자: 숫자는 원문 그대로, 문자열은 그대로, null 은 "null", 불은 true/false.
+static NSString *OJText(id v) {
+    if (!v) return @"null";
+    if ([v isKindOfClass:OJNum.class]) return JavaNumText(((OJNum *)v).raw);
+    if ([v isKindOfClass:OJNull.class]) return @"null";
+    if ([v isKindOfClass:NSString.class]) return v;
+    if ([v isKindOfClass:NSNumber.class]) return [v boolValue] ? @"true" : @"false";
+    NSMutableString *sb = [NSMutableString string]; OJWrite(sb, v, -1, 0); return sb;
+}
+static double OJDouble(id v) { return [v isKindOfClass:OJNum.class] ? [((OJNum *)v).raw doubleValue] : ([v isKindOfClass:NSString.class] ? [v doubleValue] : NAN); }
+
+/// 자바 Double.parseDouble 처럼 글자 전체가 숫자인지(앞뒤 공백 허용).
+static BOOL StrictNumber(NSString *t) {
+    NSString *x = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (x.length == 0) return NO;
+    NSScanner *sc = [NSScanner scannerWithString:x]; double d;
+    return [sc scanDouble:&d] && sc.isAtEnd && isfinite(d);
+}
+/// 자바 String.valueOf(double) 과 같은 모양(37.5666791, 35.6, 151.2093): 최단 왕복 표기, 정수값이면 '.0'.
+static NSString *FmtDouble(double v) {
+    for (int p = 1; p <= 17; p++) {
+        NSString *s = [NSString stringWithFormat:@"%.*g", p, v];
+        if ([s doubleValue] == v) {
+            if ([s rangeOfString:@"e"].location == NSNotFound && [s rangeOfString:@"."].location == NSNotFound) s = [s stringByAppendingString:@".0"];
+            return s;
+        }
+    }
+    return [NSString stringWithFormat:@"%.17g", v];
+}
+
+static NSString *WmoText(NSInteger code, NSString *unknown) {
+    static NSDictionary *W; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        W = @{@0: @"맑음", @1: @"대체로 맑음", @2: @"구름 조금", @3: @"흐림", @45: @"안개", @48: @"서리 안개", @51: @"약한 이슬비", @53: @"이슬비", @55: @"강한 이슬비",
+              @61: @"약한 비", @63: @"비", @65: @"강한 비", @66: @"약한 어는 비", @67: @"강한 어는 비", @71: @"약한 눈", @73: @"눈", @75: @"강한 눈", @77: @"싸락눈",
+              @80: @"약한 소나기", @81: @"소나기", @82: @"강한 소나기", @85: @"약한 눈 소나기", @86: @"강한 눈 소나기", @95: @"천둥번개", @96: @"우박 동반 천둥번개", @99: @"강한 우박 천둥번개"};
+    });
+    return W[@(code)] ?: unknown;
+}
+
+
+/// 자바 MoreTools.FileReaderBridge.cleanText 와 같은 규칙.
+static NSString *CleanText(NSString *html) {
+    NSRegularExpressionOptions ci = NSRegularExpressionCaseInsensitive;
+    NSString *s = RE(html, @"</(p|div|br|tr|li|h[1-6])\\s*>", @"\n", ci);
+    s = RE(s, @"<br\\s*/?>", @"\n", ci);
+    s = RE(s, @"<[^>]+>", @" ", 0);
+    s = [s stringByReplacingOccurrencesOfString:@"&nbsp;" withString:@" "];
+    s = [s stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"];
+    s = [s stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"];
+    s = [s stringByReplacingOccurrencesOfString:@"&quot;" withString:@"\""];
+    s = [s stringByReplacingOccurrencesOfString:@"&#39;" withString:@"'"];
+    s = [s stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
+    s = RE(s, @"[ \\t\\x0B\\f\\r]+", @" ", 0);
+    s = RE(s, @"\\n\\s*\\n+", @"\n\n", 0);
+    return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+/// 자바 Http.stripTags 와 같은 규칙(제목용).
+static NSString *StripTitle(NSString *html) {
+    NSString *s = RE(html, @"<script.*?</script>", @" ", NSRegularExpressionCaseInsensitive | NSRegularExpressionDotMatchesLineSeparators);
+    s = RE(s, @"<style.*?</style>", @" ", NSRegularExpressionCaseInsensitive | NSRegularExpressionDotMatchesLineSeparators);
+    s = RE(s, @"<[^>]+>", @" ", NSRegularExpressionDotMatchesLineSeparators);
+    for (NSArray *kv in @[@[@"&amp;", @"&"], @[@"&lt;", @"<"], @[@"&gt;", @">"], @[@"&quot;", @"\""], @[@"&#39;", @"'"], @[@"&nbsp;", @" "], @[@"&#x27;", @"'"], @[@"&middot;", @"·"]])
+        s = [s stringByReplacingOccurrencesOfString:kv[0] withString:kv[1]];
+    s = RE(s, @"\\s+", @" ", 0);
+    return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
 
 @implementation MoreTools
 
@@ -631,5 +757,74 @@ static NSString *Digest(NSString *alg, NSData *d) { return MoreToolsTestDigest(a
         return [MoreTools encodeDecode:Str(a, @"action", @"") text:Str(a, @"text", @"")];
     }]];
     return t;
+}
+
+#pragma mark - 네트워크 응답 파서(메서드)
+
++ (NSDictionary *)parseNominatim:(NSString *)body {
+    // 자바처럼 엄격하게: display_name·lat·lon 이 모두 '문자열' 로 있고, lat/lon 은 완전한 숫자여야 한다(아니면 못 찾은 것으로 본다)
+    id a = OJParse(body ?: @"");
+    if (![a isKindOfClass:NSArray.class] || [a count] == 0) return nil;
+    id o = [a firstObject];
+    id dn = OJGet(o, @"display_name"), la = OJGet(o, @"lat"), lo = OJGet(o, @"lon");
+    if (![dn isKindOfClass:NSString.class] || ![la isKindOfClass:NSString.class] || ![lo isKindOfClass:NSString.class]) return nil;
+    if (!StrictNumber(la) || !StrictNumber(lo)) return nil;
+    NSString *name = [[[dn componentsSeparatedByString:@","] firstObject] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return @{@"name": name ?: @"", @"lat": FmtDouble([la doubleValue]), @"lon": FmtDouble([lo doubleValue])};
+}
+
++ (NSDictionary *)parseOpenMeteoGeo:(NSString *)body {
+    id res = OJGet(OJParse(body ?: @""), @"results");
+    if (![res isKindOfClass:NSArray.class] || [res count] == 0) return nil;
+    id x = [res firstObject];
+    id nm = OJGet(x, @"name"), la = OJGet(x, @"latitude"), lo = OJGet(x, @"longitude");
+    if (![nm isKindOfClass:NSString.class] || ![la isKindOfClass:OJNum.class] || ![lo isKindOfClass:OJNum.class]) return nil;
+    return @{@"name": nm, @"lat": FmtDouble(OJDouble(la)), @"lon": FmtDouble(OJDouble(lo))};
+}
+
++ (NSString *)weatherReport:(NSString *)name body:(NSString *)body {
+    id w = OJParse(body ?: @"");
+    id c = OJGet(w, @"current"), d = OJGet(w, @"daily");
+    if (!c || !d) return nil;
+    NSMutableString *sb = [NSMutableString string];
+    [sb appendFormat:@"[%@] 지금: %@, %@°C (체감 %@°C), 습도 %@%%, 바람 %@km/h, 강수 %@mm", name,
+        WmoText((NSInteger)OJDouble(OJGet(c, @"weather_code")), @"알 수 없음"), OJText(OJGet(c, @"temperature_2m")), OJText(OJGet(c, @"apparent_temperature")),
+        OJText(OJGet(c, @"relative_humidity_2m")), OJText(OJGet(c, @"wind_speed_10m")), OJText(OJGet(c, @"precipitation"))];
+    NSArray *time = OJGet(d, @"time"), *code = OJGet(d, @"weather_code"), *tmin = OJGet(d, @"temperature_2m_min"), *tmax = OJGet(d, @"temperature_2m_max"), *pp = OJGet(d, @"precipitation_probability_max");
+    if (![time isKindOfClass:NSArray.class]) return sb;
+    for (NSUInteger i = 0; i < time.count; i++)
+        [sb appendFormat:@"\n%@: %@, %@~%@°C, 강수확률 %@%%", OJText(time[i]),
+            WmoText(i < code.count ? (NSInteger)OJDouble(code[i]) : -1, @"?"),
+            i < tmin.count ? OJText(tmin[i]) : @"null", i < tmax.count ? OJText(tmax[i]) : @"null", i < pp.count ? OJText(pp[i]) : @"null"];
+    return sb;
+}
+
++ (NSString *)pageText:(NSString *)html finalUrl:(NSString *)finalUrl maxChars:(NSInteger)maxChars {
+    html = html ?: @"";
+    NSRegularExpressionOptions cis = NSRegularExpressionCaseInsensitive | NSRegularExpressionDotMatchesLineSeparators;
+    NSRegularExpression *tre = [NSRegularExpression regularExpressionWithPattern:@"<title[^>]*>(.*?)</title>" options:cis error:nil];
+    NSTextCheckingResult *tm = [tre firstMatchInString:html options:0 range:NSMakeRange(0, html.length)];
+    NSString *title = tm ? StripTitle([html substringWithRange:[tm rangeAtIndex:1]]) : @"";
+    NSString *body = RE(html, @"<(script|style|noscript|nav|footer|header|aside|form|iframe)[^>]*>.*?</\\1>", @" ", cis);
+    NSRegularExpression *are = [NSRegularExpression regularExpressionWithPattern:@"<(article|main)[^>]*>(.*)</\\1>" options:cis error:nil];
+    NSTextCheckingResult *am = [are firstMatchInString:body options:0 range:NSMakeRange(0, body.length)];
+    if (am) body = [body substringWithRange:[am rangeAtIndex:2]];
+    NSString *text = CleanText(body);
+    maxChars = MAX(500, MIN(maxChars, 20000));
+    NSString *cut = (NSInteger)text.length > maxChars ? [[text substringToIndex:maxChars] stringByAppendingString:@"\n...(잘림)"] : text;
+    return [NSString stringWithFormat:@"[%@] %@\n%@", title, finalUrl ?: @"", cut];
+}
+
++ (NSString *)parseTranslate:(NSString *)body to:(NSString *)to {
+    id j = OJParse(body ?: @"");
+    if (![j isKindOfClass:NSArray.class] || [j count] == 0) return nil;
+    id segs = [j objectAtIndex:0];
+    if (![segs isKindOfClass:NSArray.class]) return nil;
+    NSMutableString *out = [NSMutableString string];
+    for (id s in segs) if ([s isKindOfClass:NSArray.class] && [s count] > 0 && [[s objectAtIndex:0] isKindOfClass:NSString.class]) [out appendString:[s objectAtIndex:0]];
+    // 자바 optString(2, "?"): 값이 있으면 그 글자(문자열이 아니면 그 표기), 없거나 null 이면 "?"
+    NSString *src = @"?";
+    if ([j count] > 2) { id v = [j objectAtIndex:2]; if (v && ![v isKindOfClass:OJNull.class]) src = OJText(v); }
+    return [NSString stringWithFormat:@"[%@ -> %@] %@", src, to, out];
 }
 @end

@@ -1,4 +1,5 @@
 #import "Tools.h"
+#import "MoreTools.h"
 #import <UIKit/UIKit.h>
 #include <sys/utsname.h>
 #include <mach/mach.h>
@@ -21,7 +22,7 @@ static NSString *Enc(NSString *s) {
     return [s stringByAddingPercentEncodingWithAllowedCharacters:ok] ?: s;
 }
 
-typedef struct { NSInteger code; NSString *body; } HttpResp;
+typedef struct { NSInteger code; NSString *body; NSString *finalUrl; } HttpResp;   // finalUrl: 리다이렉트 뒤 주소(웹페이지 읽기에서 보여 준다)
 
 // 동기 GET (도구는 백그라운드 스레드에서 실행된다). 응답은 3MB 까지만 읽는다.
 static HttpResp HttpGet(NSString *url, NSString *ua, NSTimeInterval timeout) {
@@ -38,6 +39,7 @@ static HttpResp HttpGet(NSString *url, NSString *ua, NSTimeInterval timeout) {
     [[s dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
         if (!e) {
             r.code = [(NSHTTPURLResponse *)resp statusCode];
+            r.finalUrl = resp.URL.absoluteString;
             if (d.length > 3000000) d = [d subdataWithRange:NSMakeRange(0, 3000000)];
             r.body = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
         }
@@ -358,6 +360,40 @@ static NSString *Resolve(NSString *root, NSString *rel, NSString **error) {
         }],
         [BlockTool toolWithName:@"arxiv" desc:@"arXiv 에서 논문을 검색해 제목·저자·초록을 돌려준다." specs:@[@"query:string:검색어(영어 권장):required"] run:^NSString *(NSDictionary *a) {
             return Arxiv(Str(a, @"query", @""));
+        }],
+        // ---- 날씨 · 웹페이지 · 번역 (안드로이드 MoreTools 와 같은 URL·같은 결과 문구. 응답 해석은 MoreTools 의 파서가 한다)
+        [BlockTool toolWithName:@"weather" desc:@"도시의 현재 날씨와 며칠간 예보(최대 7일)를 알려 준다. place 는 한글/영문 지명(예: 서울, 부산, Tokyo). 키 불필요."
+                         specs:@[@"place:string:도시 이름:required", @"days:integer:예보 일수(기본 3, 최대 7)"] run:^NSString *(NSDictionary *a) {
+            NSString *place = Str(a, @"place", @"");
+            // 한글 지명은 Open-Meteo 지오코딩이 못 찾으므로 OSM Nominatim 을 먼저 쓴다
+            NSDictionary *g = [MoreTools parseNominatim:HttpGet([NSString stringWithFormat:@"https://nominatim.openstreetmap.org/search?q=%@&format=json&limit=1&accept-language=ko", Enc(place)], UA_DESKTOP, 12).body];
+            if (!g) g = [MoreTools parseOpenMeteoGeo:HttpGet([NSString stringWithFormat:@"https://geocoding-api.open-meteo.com/v1/search?name=%@&count=1&language=ko", Enc(place)], UA_DESKTOP, 12).body];
+            if (!g) return [NSString stringWithFormat:@"오류: '%@' 위치를 찾지 못했어요. 도시 이름을 더 정확히 알려 주세요.", place];
+            NSInteger days = (NSInteger)Num(a, @"days", 3); if (days <= 0) days = 3; days = MAX(1, MIN(days, 7));
+            NSString *url = [NSString stringWithFormat:@"https://api.open-meteo.com/v1/forecast?latitude=%@&longitude=%@&timezone=auto&forecast_days=%ld"
+                             "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,precipitation"
+                             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max", g[@"lat"], g[@"lon"], (long)days];
+            HttpResp r = HttpGet(url, UA_DESKTOP, 15);
+            NSString *rep = r.code == 200 ? [MoreTools weatherReport:g[@"name"] body:r.body] : nil;
+            return rep ?: [NSString stringWithFormat:@"오류: 날씨 정보를 받지 못했어요(응답 %ld).", (long)r.code];
+        }],
+        [BlockTool toolWithName:@"fetch_webpage" desc:@"웹페이지 주소의 본문 글을 가져온다(광고·메뉴 제거). 검색 결과의 링크를 실제로 읽을 때 쓴다. max_chars 최대 20000."
+                         specs:@[@"url:string:웹페이지 주소:required", @"max_chars:integer:가져올 최대 글자 수(기본 8000)"] run:^NSString *(NSDictionary *a) {
+            NSString *url = Str(a, @"url", @"");
+            NSRegularExpression *sch = [NSRegularExpression regularExpressionWithPattern:@"^https?://" options:0 error:nil];
+            if (![sch firstMatchInString:url options:0 range:NSMakeRange(0, url.length)]) url = [@"https://" stringByAppendingString:url];
+            if (![NSURL URLWithString:url]) return @"오류: 올바른 웹 주소가 아니에요.";
+            HttpResp r = HttpGet(url, UA_DESKTOP, 20);
+            if (r.code != 200) return [NSString stringWithFormat:@"오류: 페이지 응답 %ld", (long)r.code];
+            return [MoreTools pageText:r.body finalUrl:r.finalUrl ?: url maxChars:(NSInteger)Num(a, @"max_chars", 8000)];
+        }],
+        [BlockTool toolWithName:@"translate_text" desc:@"글을 번역한다. to_language 는 언어 코드(ko, en, ja, zh-CN, es, fr, de 등). from_language 를 비우면 자동 감지. 키 불필요."
+                         specs:@[@"text:string:번역할 글:required", @"to_language:string:도착 언어 코드(기본 ko)", @"from_language:string:원래 언어 코드(기본 auto)"] run:^NSString *(NSDictionary *a) {
+            NSString *text = Str(a, @"text", @""), *to = Str(a, @"to_language", @"ko"), *src = Str(a, @"from_language", @"auto");
+            if (text.length > 4500) return @"오류: 한 번에 번역하기엔 글이 너무 길어요(4500자 이하).";
+            HttpResp r = HttpGet([NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=%@&tl=%@&dt=t&q=%@", Enc(src), Enc(to), Enc(text)], UA_DESKTOP, 15);
+            if (r.code != 200) return [NSString stringWithFormat:@"오류: 번역 서비스 응답 %ld", (long)r.code];
+            return [MoreTools parseTranslate:r.body to:to] ?: @"오류: 번역 결과를 읽지 못했어요.";
         }],
     ];
 }
