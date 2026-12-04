@@ -159,7 +159,7 @@ public final class MoreTools {
                     else v = new Val(Math.floor(v.v / r.v), false);
                 }
                 else if (eat("*")) { Val r = unary(); v = (v.isInt && r.isInt) ? Val.ofBig(v.bi().multiply(r.bi())) : new Val(v.v * r.v, false); }
-                else if (eat("/")) { Val r = unary(); zero(r); v = Val.f(v.isInt && r.isInt ? new java.math.BigDecimal(v.bi()).divide(new java.math.BigDecimal(r.bi()), java.math.MathContext.DECIMAL64).doubleValue() : v.v / r.v); }
+                else if (eat("/")) { Val r = unary(); zero(r); v = Val.f(v.isInt && r.isInt ? trueDivide(v.bi(), r.bi()) : v.v / r.v); }
                 else if (eat("%")) {
                     Val r = unary(); zero(r);
                     if (v.isInt && r.isInt) { java.math.BigInteger m = v.bi().mod(r.bi().abs()); if (r.bi().signum() < 0 && m.signum() != 0) m = m.add(r.bi()); v = Val.ofBig(m); }
@@ -246,7 +246,25 @@ public final class MoreTools {
             return a.get(n).v;
         }
 
-        static double fact(double x) {
+        /** 파이썬 int/int(true division): 정확한 몫을 가장 가까운 double 로 '한 번만' 반올림한다(짝수 쪽). 자바 BigDecimal.divide(DECIMAL64) 는 16자리로 먼저 잘라 마지막 자리가 어긋난다. */
+    static double trueDivide(java.math.BigInteger a, java.math.BigInteger b) {
+        if (a.signum() == 0) return 0.0;
+        boolean neg = a.signum() != b.signum();
+        java.math.BigInteger x = a.abs(), y = b.abs();
+        long s = Math.max(0, 55L - (x.bitLength() - y.bitLength()));
+        java.math.BigInteger[] qr = x.shiftLeft((int) s).divideAndRemainder(y);
+        java.math.BigInteger q = qr[0];
+        int drop = q.bitLength() - 53;
+        java.math.BigInteger hi = q.shiftRight(drop), lo = q.subtract(hi.shiftLeft(drop));
+        java.math.BigInteger half = java.math.BigInteger.ONE.shiftLeft(drop - 1);
+        int c = lo.compareTo(half);
+        boolean up = c > 0 || (c == 0 && (qr[1].signum() != 0 || hi.testBit(0)));
+        if (up) hi = hi.add(java.math.BigInteger.ONE);
+        double d = Math.scalb(hi.doubleValue(), (int) (drop - s));
+        return neg ? -d : d;
+    }
+
+    static double fact(double x) {
             if (x < 0 || x != Math.floor(x)) throw new IllegalArgumentException("factorial 은 0 이상의 정수만 돼요");
             if (x > 170) throw new IllegalArgumentException("숫자가 너무 커요");
             double r = 1;
@@ -273,8 +291,8 @@ public final class MoreTools {
                 case "ceil": return Val.i(Math.ceil(arg(a, 0)));
                 case "factorial": return Val.i(fact(arg(a, 0)));
                 case "gcd": { long x = (long) Math.abs(arg(a, 0)), y = (long) Math.abs(arg(a, 1)); while (y != 0) { long t = x % y; x = y; y = t; } return Val.i(x); }
-                case "radians": return Val.f(Math.toRadians(arg(a, 0)));
-                case "degrees": return Val.f(Math.toDegrees(arg(a, 0)));
+                case "radians": return Val.f(arg(a, 0) * (Math.PI / 180.0));        // 파이썬 math.radians: x * (pi/180)
+                case "degrees": return Val.f(arg(a, 0) * (180.0 / Math.PI));        // 파이썬 math.degrees: x * (180/pi)
                 case "fabs": return Val.f(Math.abs(arg(a, 0)));
                 case "abs": return new Val(Math.abs(arg(a, 0)), a.get(0).isInt);
                 case "comb": {
@@ -766,21 +784,48 @@ public final class MoreTools {
         return pyRepr(v);
     }
 
-    /** 파이썬 float repr 과 같은 모양: 최단 왕복 문자열, 정수형 값은 '5.0', 아주 크거나 작으면 지수 표기. */
+    /** a(양수)를 유효숫자 sig 자리로 정확히(BigDecimal(double) HALF_EVEN) 반올림한 "d.ddde±XX" 문자열. */
+    static String sciExact(double a, int sig) {
+        java.math.BigDecimal bd = new java.math.BigDecimal(a).round(new java.math.MathContext(sig, java.math.RoundingMode.HALF_EVEN));
+        String digits = bd.unscaledValue().toString();
+        int exp = bd.precision() - bd.scale() - 1;
+        StringBuilder d = new StringBuilder(digits);
+        while (d.length() < sig) d.append('0');
+        String m = sig > 1 ? d.charAt(0) + "." + d.substring(1, sig) : d.substring(0, 1);
+        return m + "e" + (exp < 0 ? "-" : "+") + Math.abs(exp);
+    }
+
+    /**
+     * 파이썬 float repr 과 같은 모양: 최단 왕복 문자열, 정수형 값은 '5.0', 지수가 -4 미만이거나 16 이상이면 지수 표기.
+     * 자바 Double.toString 은 JDK 17 까지 최단 표기를 보장하지 않아(9.7890385966202592e+16 처럼 길게 나옴) 직접 구한다:
+     * 유효숫자 1~17자리 중 다시 읽었을 때 같은 double 이 되는 가장 짧은 것.
+     */
     static String pyRepr(double v) {
         if (v == 0) return (1 / v < 0) ? "-0.0" : "0.0";
-        String r = Double.toString(Math.abs(v));            // 자바도 최단 왕복(JDK 19+ 보장, 17 은 거의 동일)
+        double a = Math.abs(v);
         String sign = v < 0 ? "-" : "";
-        java.math.BigDecimal bd = new java.math.BigDecimal(r);
-        int exp10 = bd.precision() - bd.scale() - 1;
-        if (exp10 < -4 || exp10 >= 16) {
-            String digits = bd.unscaledValue().toString().replaceAll("0+$", "");
-            if (digits.isEmpty()) digits = "0";
-            String mant = digits.length() > 1 ? digits.charAt(0) + "." + digits.substring(1) : digits;
-            return sign + mant + "e" + (exp10 < 0 ? "-" : "+") + (Math.abs(exp10) < 10 ? "0" : "") + Math.abs(exp10);
+        String e = null;
+        for (int p = 1; p <= 17; p++) {
+            String t = sciExact(a, p);        // 정확한 이진 값(BigDecimal) 기준으로 반올림(파이썬·C 와 같다). String.format 은 Double.toString 값 위에서 반올림해 어긋난다
+            if (Double.parseDouble(t) == a) { e = t; break; }
         }
-        String plain = bd.stripTrailingZeros().toPlainString();
-        if (!plain.contains(".")) plain += ".0";
+        if (e == null) e = sciExact(a, 17);
+        int ei = e.indexOf('e');
+        String mant = e.substring(0, ei);
+        int exp10 = Integer.parseInt(e.substring(ei + 1));
+        String digits = mant.replace(".", "").replaceAll("0+$", "");
+        if (digits.isEmpty()) digits = "0";
+        if (exp10 < -4 || exp10 >= 16) {
+            String m = digits.length() > 1 ? digits.charAt(0) + "." + digits.substring(1) : digits;
+            return sign + m + "e" + (exp10 < 0 ? "-" : "+") + (Math.abs(exp10) < 10 ? "0" : "") + Math.abs(exp10);
+        }
+        String plain;
+        if (exp10 >= 0) {
+            if (digits.length() <= exp10 + 1) { StringBuilder z = new StringBuilder(digits); while (z.length() < exp10 + 1) z.append('0'); plain = z + ".0"; }
+            else plain = digits.substring(0, exp10 + 1) + "." + digits.substring(exp10 + 1);
+        } else {
+            StringBuilder z = new StringBuilder("0."); for (int k = 0; k < -exp10 - 1; k++) z.append('0'); plain = z + digits;
+        }
         return sign + plain;
     }
 
