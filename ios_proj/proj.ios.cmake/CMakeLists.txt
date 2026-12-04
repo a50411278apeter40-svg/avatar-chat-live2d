@@ -99,6 +99,11 @@ find_library(METALKIT_LIBRARY MetalKit)
 find_library(METAL_LIBRARY Metal)
 find_library(QUARTZCORE_LIBRARY QuartzCore)
 find_library(UIKIT_LIBRARY UIKit)
+find_library(AVFOUNDATION_LIBRARY AVFoundation)          # 영상 프레임·소리(IosMedia)
+find_library(PDFKIT_LIBRARY PDFKit)                      # PDF 페이지 그리기(IosMedia)
+find_library(PHOTOSUI_LIBRARY PhotosUI)                  # 사진·영상 선택기(ChatOverlay)
+find_library(UTTYPES_LIBRARY UniformTypeIdentifiers)     # 파일 선택기 형식(ChatOverlay)
+find_library(COREMEDIA_LIBRARY CoreMedia)
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +127,7 @@ add_library(ChatKit STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/FileReader.mm
   ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/Attachments.mm
   ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/MoreTools.mm
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat/IosMedia.mm
 )
 target_include_directories(ChatKit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/Chat)
 # 챗봇 계층은 Live2D/Cubism 헤더를 전혀 쓰지 않는다(모델 연결은 앱이 넘겨 주는 블록으로만 한다). Foundation/UIKit 만 필요하다.
@@ -147,8 +153,14 @@ target_link_libraries(${APP_NAME}
   ${METAL_LIBRARY}
   ${QUARTZCORE_LIBRARY}
   ${UIKIT_LIBRARY}
+  ${AVFOUNDATION_LIBRARY}
+  ${PDFKIT_LIBRARY}
+  ${PHOTOSUI_LIBRARY}
+  ${UTTYPES_LIBRARY}
+  ${COREMEDIA_LIBRARY}
 )
-target_link_libraries(ChatKit PUBLIC ${FOUNDATION_LIBRARY} ${UIKIT_LIBRARY} ${QUARTZCORE_LIBRARY} z)   # z: zip 해제(MiniZip)
+target_link_libraries(ChatKit PUBLIC ${FOUNDATION_LIBRARY} ${UIKIT_LIBRARY} ${QUARTZCORE_LIBRARY}
+  ${AVFOUNDATION_LIBRARY} ${PDFKIT_LIBRARY} ${PHOTOSUI_LIBRARY} ${UTTYPES_LIBRARY} ${COREMEDIA_LIBRARY} z)   # z: zip 해제(MiniZip)
 # Specify include directories.
 target_include_directories(${APP_NAME} PRIVATE ${STB_PATH})
 # 정적 라이브러리의 Objective-C 클래스/카테고리를 링크 시 버리지 않도록 한다.

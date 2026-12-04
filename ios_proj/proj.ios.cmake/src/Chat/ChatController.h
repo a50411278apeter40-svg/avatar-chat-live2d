@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "Avatar.h"
+#import "ConversationManager.h"
+#import "Attachments.h"
 
 @protocol ChatUi <NSObject>
 - (void)showBubble:(NSString *)text user:(BOOL)user;
@@ -24,6 +26,25 @@ extern const int kChatMaxToolRounds;
 - (BOOL)hasKey;
 - (void)setApiKey:(NSString *)key;
 - (void)ask:(NSString *)text;
+/// 글과 함께 올린 파일(사진·소리·영상·문서 등)을 보낸다. 글이 없어도 첨부만으로 보낼 수 있다.
+- (void)ask:(NSString *)text atts:(NSArray<NSDictionary *> *)atts;
+
+// ---- 여러 대화 / 첨부 (안드로이드 ChatController 와 같은 API)
+- (NSArray<ConvItem *> *)conversations:(NSString *)query;
+- (NSString *)currentConversationId;
+- (NSString *)currentTitle;
+/// 새 대화를 시작한다. 답하는 중이면 거절(기록이 섞이지 않게).
+- (BOOL)newConversation;
+- (BOOL)switchConversation:(NSString *)cid;
+- (BOOL)deleteConversation:(NSString *)cid;
+- (void)renameConversation:(NSString *)cid title:(NSString *)title;
+/// 화면에 보여 줄 대화 내용(도구 호출은 생략). cid 가 비면 현재 대화.
+- (NSArray<GeminiMessage *> *)messagesOf:(NSString *)cid;
+/// 사진·문서 등을 현재 대화 폴더로 복사한다(이름·크기·종류 메타를 돌려준다). 오래 걸릴 수 있어 백그라운드에서 부른다.
+- (NSDictionary *)addUploadFromPath:(NSString *)path displayName:(NSString *)name error:(NSString **)error;
+- (NSDictionary *)addUploadData:(NSData *)data displayName:(NSString *)name error:(NSString **)error;
+/// 영상·PDF 변환기(iOS 구현). 없으면 영상·PDF 는 안내 문구만 보낸다.
+@property (nonatomic, strong) id<MediaDecoder> mediaDecoder;
 - (void)stop;
 - (void)resetMemory;
 - (BOOL)isBusy;

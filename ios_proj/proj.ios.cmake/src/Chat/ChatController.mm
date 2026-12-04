@@ -6,6 +6,7 @@
 #import "GeminiClient.h"
 #import "StreamParser.h"
 #import "Tools.h"
+#import "MoreTools.h"
 
 const int kChatMaxToolRounds = 40;
 
@@ -15,6 +16,8 @@ const int kChatMaxToolRounds = 40;
     NSString *_model;
     NSString *_systemPrompt;
     ChatStore *_store;
+    ConversationManager *_convs;       // 여러 대화 목록·전환·삭제
+    id<MediaDecoder> _decoder;
     NSMutableArray<id<ChatTool>> *_tools;
     GeminiClient *_client;
     NSString *_apiKey;
@@ -31,16 +34,73 @@ const int kChatMaxToolRounds = 40;
         _systemPrompt = path ? [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] : nil;
         if (_systemPrompt.length == 0) _systemPrompt = @"당신은 사용자의 폰 화면에 서 있는 Live2D 아바타입니다. 항상 한국어로 짧게 말하세요.";
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        _store = [[ChatStore alloc] initWithDir:[docs stringByAppendingPathComponent:@"history"]];
-        [_store load];
+        _convs = [[ConversationManager alloc] initWithRoot:[docs stringByAppendingPathComponent:@"history"]];
+        [self openCurrentStore];
 
         _tools = [NSMutableArray array];
         [_tools addObjectsFromArray:[ChatTools fileToolsWithRoot:[docs stringByAppendingPathComponent:@"workspace"]]];
         [_tools addObjectsFromArray:[ChatTools webTools]];
+        // 올린 파일 3 + 추가 도구: 대화를 바꿔도 항상 '현재 대화' 의 업로드 폴더를 본다
+        __weak ConversationManager *wc = _convs;
+        [_tools addObjectsFromArray:[MoreTools uploadToolsWithDir:^NSString *{ ConversationManager *c = wc; return [c filesDirFor:c.currentId]; }]];
+        [_tools addObjectsFromArray:[MoreTools moreTools]];
         [_tools addObjectsFromArray:[ChatTools systemTools]];
         [_tools addObjectsFromArray:[ChatTools avatarToolsWith:avatar]];
     }
     return self;
+}
+
+#pragma mark - 여러 대화 / 첨부
+
+- (void)openCurrentStore {
+    ChatStore *st = [[ChatStore alloc] initWithDir:[_convs folderFor:_convs.currentId]];
+    st.decoder = _decoder;
+    [st load];
+    _store = st;
+}
+- (id<MediaDecoder>)mediaDecoder { return _decoder; }
+- (void)setMediaDecoder:(id<MediaDecoder>)d { _decoder = d; _store.decoder = d; }
+
+- (NSArray<ConvItem *> *)conversations:(NSString *)query { return [_convs search:query]; }
+- (NSString *)currentConversationId { return _convs.currentId; }
+- (NSString *)currentTitle { ConvItem *x = [_convs itemFor:_convs.currentId]; return x.title ?: @"대화"; }
+
+- (BOOL)newConversation {
+    if (_busy) { [_ui notice:@"답하는 중이라 잠시 뒤에 바꿀 수 있어요."]; return NO; }
+    [_store save];
+    [_convs newConversation:@"새 대화"];
+    [self openCurrentStore];
+    return YES;
+}
+- (BOOL)switchConversation:(NSString *)cid {
+    if (_busy) { [_ui notice:@"답하는 중이라 잠시 뒤에 바꿀 수 있어요."]; return NO; }
+    if ([cid isEqualToString:_convs.currentId]) return NO;
+    [_store save];
+    if (![_convs switchTo:cid]) return NO;
+    [self openCurrentStore];
+    return YES;
+}
+- (BOOL)deleteConversation:(NSString *)cid {
+    BOOL cur = [cid isEqualToString:_convs.currentId];
+    if (_busy && cur) { [_ui notice:@"답하는 중에는 지금 대화를 지울 수 없어요."]; return NO; }
+    BOOL ok = [_convs deleteConversation:cid];
+    if (ok && cur) [self openCurrentStore];
+    return ok;
+}
+- (void)renameConversation:(NSString *)cid title:(NSString *)title { [_convs rename:cid title:title]; }
+
+- (NSArray<GeminiMessage *> *)messagesOf:(NSString *)cid {
+    if (cid.length == 0 || [cid isEqualToString:_convs.currentId]) return [_store.messages copy];
+    ChatStore *st = [[ChatStore alloc] initWithDir:[_convs folderFor:cid]];
+    [st load];
+    return [st.messages copy];
+}
+
+- (NSDictionary *)addUploadFromPath:(NSString *)path displayName:(NSString *)name error:(NSString **)error {
+    return [Attachments saveFile:path displayName:name filesDir:[_convs filesDirFor:_convs.currentId] error:error];
+}
+- (NSDictionary *)addUploadData:(NSData *)data displayName:(NSString *)name error:(NSString **)error {
+    return [Attachments saveData:data displayName:name filesDir:[_convs filesDirFor:_convs.currentId] error:error];
 }
 
 - (NSInteger)toolCount { return _tools.count; }
@@ -88,18 +148,25 @@ const int kChatMaxToolRounds = 40;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w mouthLoop]; });
 }
 
-- (void)ask:(NSString *)userText {
-    if ([[userText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0) return;
+- (void)ask:(NSString *)userText { [self ask:userText atts:nil]; }
+
+- (void)ask:(NSString *)userText atts:(NSArray<NSDictionary *> *)atts {
+    BOOL hasAtts = atts.count > 0;
+    if ([[userText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0 && !hasAtts) return;
     if (![self hasKey]) { [_ui notice:@"먼저 Gemini API 키를 입력해 주세요."]; return; }
     if (_busy) { [_ui notice:@"아직 대답하는 중이에요."]; return; }
     _cancelled = NO; _busy = YES;
     [_bubbleText setString:@""]; _speakEnd = 0;
     [_ui setBusy:YES];
-    [_ui showBubble:userText user:YES];
-    [_store add:@"user" text:userText];
+    NSString *shown = [[userText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0
+        ? [NSString stringWithFormat:@"(파일 %lu개)", (unsigned long)atts.count] : userText;
+    [_ui showBubble:hasAtts ? [NSString stringWithFormat:@"%@  📎%lu", shown, (unsigned long)atts.count] : shown user:YES];
+    ChatStore *turnStore = _store;                       // 이 응답이 속한 대화(응답 중에는 전환이 막혀 있지만, 끝까지 같은 저장소에 쓴다)
+    NSString *turnId = _convs.currentId;
+    [turnStore add:@"user" text:userText ?: @"" atts:atts];
+    [_convs touch:turnId count:turnStore.messages.count firstUser:shown];
     [_avatar setExpression:@"thinking" intensity:0.5];
 
-    NSMutableArray<GeminiMessage *> *hist = [[_store forModel] mutableCopy];
     GeminiClient *client = [[GeminiClient alloc] initWithKey:_apiKey model:_model];
     _client = client;
     StreamParser *parser = [StreamParser new];
@@ -109,6 +176,9 @@ const int kChatMaxToolRounds = 40;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *result = nil, *error = nil;
+        // 첨부한 영상·PDF 를 프레임·페이지 이미지로 바꾸는 일은 수 초 걸릴 수 있어 메인 스레드가 아니라 여기(작업 스레드)에서 한다
+        if (hasAtts) [self thought:@"첨부한 파일을 AI 가 볼 수 있게 준비하고 있어요" kind:@"note"];
+        NSMutableArray<GeminiMessage *> *hist = [[turnStore forModel] mutableCopy];
         BOOL ok = [client runWithTools:sys history:hist tools:tools maxRounds:kChatMaxToolRounds
             onToken:^(NSString *t) {
                 [full appendString:t];
@@ -131,11 +201,11 @@ const int kChatMaxToolRounds = 40;
         if (ok) for (ChatSegment *s in [parser flush]) [self enqueue:s];
         NSString *reply = [StreamParser stripTags:full];
         NSString *err = ok ? nil : error;
-        [self onMain:^{ [self finishTurn:err reply:reply]; }];
+        [self onMain:^{ [self finishTurn:err reply:reply store:turnStore convId:turnId]; }];
     });
 }
 
-- (void)finishTurn:(NSString *)error reply:(NSString *)reply {
+- (void)finishTurn:(NSString *)error reply:(NSString *)reply store:(ChatStore *)turnStore convId:(NSString *)turnId {
     _busy = NO;
     [_ui setBusy:NO];
     [_ui endThoughtsAfter:7];                                          // 생각 풍선은 말풍선보다 오래 남겨 읽을 시간을 준다
@@ -146,9 +216,10 @@ const int kChatMaxToolRounds = 40;
         [_avatar setExpression:@"worried" intensity:0.6];
     }
     if (reply.length > 0) {
-        [_store add:@"model" text:reply];
-        [_store save];
-        [self maybeSummarizeAsync];
+        [turnStore add:@"model" text:reply];
+        [turnStore save];
+        [_convs touch:turnId count:turnStore.messages.count firstUser:nil];
+        [self maybeSummarizeAsync:turnStore];
         // 말이 끝나는 시점에 표정을 되돌리고 말풍선을 숨긴다
         NSTimeInterval wait = MAX(0.0, _speakEnd - CACurrentMediaTime()) + 0.3;
         __weak ChatController *w = self;
@@ -158,23 +229,24 @@ const int kChatMaxToolRounds = 40;
             [s->_ui hideBubbleAfter:5];
         });
     } else if (error) {
-        [_store removeLastIfUser];
-        [_store save];
+        [turnStore removeLastIfUser];
+        [turnStore save];
+        [_convs touch:turnId count:turnStore.messages.count firstUser:nil];
     }
 }
 
-- (void)maybeSummarizeAsync {
-    if (![_store needsSummary]) return;
+- (void)maybeSummarizeAsync:(ChatStore *)store {
+    if (![store needsSummary]) return;
     NSString *key = _apiKey, *model = _model;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSInteger cut = [self->_store summaryCut];
+        NSInteger cut = [store summaryCut];
         if (cut <= 0) return;
-        NSString *prompt = [NSString stringWithFormat:@"[기존 요약]\n%@\n\n[새 대화]\n%@", self->_store.summary.length ? self->_store.summary : @"(없음)", [self->_store transcriptUpTo:cut]];
+        NSString *prompt = [NSString stringWithFormat:@"[기존 요약]\n%@\n\n[새 대화]\n%@", store.summary.length ? store.summary : @"(없음)", [store transcriptUpTo:cut]];
         NSString *sys = @"너는 대화 요약기다. '기존 요약'과 '새 대화'를 합쳐 하나의 한국어 요약으로 갱신하라. "
                         "반드시 보존: 사용자 이름/선호/약속/목표, 진행 중인 일, 중요한 결정. 버려도 됨: 인사, 잡담. 간결한 항목으로 최대 3000자. 요약문만 출력.";
         NSString *err = nil;
         NSString *out = [[[GeminiClient alloc] initWithKey:key model:model] streamPlain:sys history:@[[GeminiMessage role:@"user" text:prompt]] error:&err];
-        if (out) [self->_store applySummary:out upTo:cut];
+        if (out) [store applySummary:out upTo:cut];
     });
 }
 

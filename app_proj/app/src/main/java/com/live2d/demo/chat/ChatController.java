@@ -193,8 +193,6 @@ public class ChatController {
         avatar.setExpression("thinking", 0.5);
         final ChatStore turnStore = store;                 // 이 응답이 속한 대화(응답 중에는 전환이 막혀 있지만, 끝까지 같은 저장소에 쓴다)
         final String turnId = convs.currentId();
-        final List<GeminiClient.Message> hist = new ArrayList<>(turnStore.forModel());
-        final int startSize = hist.size();
         client = new GeminiClient(apiKey, model);
         final StreamParser parser = new StreamParser();
         final StringBuilder full = new StringBuilder();
@@ -203,6 +201,9 @@ public class ChatController {
             @Override public void run() {
                 String err = null;
                 try {
+                    // 첨부한 영상·PDF 를 프레임·페이지 이미지로 바꾸는 일은 수 초 걸릴 수 있어 UI 스레드가 아니라 여기(작업 스레드)에서 한다
+                    if (hasAtts) thought("note", "첨부한 파일을 AI 가 볼 수 있게 준비하고 있어요");
+                    final List<GeminiClient.Message> hist = new ArrayList<>(turnStore.forModel());
                     client.runWithTools(systemPrompt, hist, tools, MAX_TOOL_ROUNDS, new GeminiClient.Listener() {
                         @Override public void onToken(String t) {
                             full.append(t);
