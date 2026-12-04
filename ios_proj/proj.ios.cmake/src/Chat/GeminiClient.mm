@@ -142,7 +142,7 @@ NSString *const kAIServerModel = @"google/gemma-4-E4B-it";
 
 /// 저장된 대화(파트 배열)를 OpenAI 메시지 배열로 바꾼다.
 /// model 글 → assistant.content, functionCall → assistant.tool_calls(id 가 없으면 만든다), user 의 functionResponse → role:tool(tool_call_id 로 짝),
-/// inlineData 이미지/오디오/영상 → image_url(data URI)/input_audio/video_url. 생각(thought) 파트는 보내지 않는다.
+/// inlineData 이미지/오디오/영상 → image_url/audio_url/video_url(모두 data URI). 생각(thought) 파트는 보내지 않는다.
 + (NSArray *)openAiMessages:(NSString *)sys history:(NSArray<GeminiMessage *> *)history {
     NSMutableArray *out = [NSMutableArray arrayWithObject:@{@"role": @"system", @"content": sys ?: @""}];
     NSMutableArray<NSString *> *pending = [NSMutableArray array];      // 아직 결과를 받지 못한 호출 id(순서대로)
@@ -174,11 +174,8 @@ NSString *const kAIServerModel = @"google/gemma-4-E4B-it";
                 NSDictionary *d = p[@"inlineData"];
                 NSString *mime = d[@"mimeType"] ?: @"application/octet-stream", *data = d[@"data"] ?: @"";
                 if ([mime hasPrefix:@"image/"]) [content addObject:@{@"type": @"image_url", @"image_url": @{@"url": [NSString stringWithFormat:@"data:%@;base64,%@", mime, data]}}];
-                else if ([mime hasPrefix:@"audio/"]) {
-                    NSString *fmt = [mime substringFromIndex:6];
-                    if ([fmt isEqualToString:@"mpeg"]) fmt = @"mp3"; else if ([fmt isEqualToString:@"x-wav"]) fmt = @"wav";
-                    [content addObject:@{@"type": @"input_audio", @"input_audio": @{@"data": data, @"format": fmt}}];
-                } else if ([mime hasPrefix:@"video/"]) [content addObject:@{@"type": @"video_url", @"video_url": @{@"url": [NSString stringWithFormat:@"data:%@;base64,%@", mime, data]}}];
+                else if ([mime hasPrefix:@"audio/"])      // 이 서버는 오디오를 audio_url(data URI)로 받는다(OpenAI 의 input_audio 는 처리하지 않는다)
+                    [content addObject:@{@"type": @"audio_url", @"audio_url": @{@"url": [NSString stringWithFormat:@"data:%@;base64,%@", mime, data]}}]; else if ([mime hasPrefix:@"video/"]) [content addObject:@{@"type": @"video_url", @"video_url": @{@"url": [NSString stringWithFormat:@"data:%@;base64,%@", mime, data]}}];
                 else [text appendFormat:@"[첨부: %@]", mime];
             } else if ([p[@"text"] isKindOfClass:NSString.class]) {
                 if (isModel) [text appendString:p[@"text"]]; else [content addObject:@{@"type": @"text", @"text": p[@"text"]}];
@@ -202,8 +199,8 @@ NSString *const kAIServerModel = @"google/gemma-4-E4B-it";
 - (NSData *)buildBody:(NSString *)sys history:(NSArray<GeminiMessage *> *)history tools:(NSArray<id<ChatTool>> *)tools {
     NSMutableDictionary *body = [@{
         @"model": _model, @"stream": @YES, @"temperature": @0.9,
-        // 대화용 아바타라 깊은 추론이 필요 없다. 생각 단계를 최소로(서버가 지원하지 않으면 무시된다).
-        @"reasoning_effort": @"minimal",
+        // 이 서버는 reasoning_effort 를 읽지 않고 chat_template_kwargs.enable_thinking(기본 켜짐)을 읽는다. 대화용이라 끈다(첫 글자가 빨라진다).
+        @"chat_template_kwargs": @{@"enable_thinking": @NO},
         @"messages": [GeminiClient openAiMessages:sys history:history],
     } mutableCopy];
     if (tools.count) {

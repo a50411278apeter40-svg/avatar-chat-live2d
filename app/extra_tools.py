@@ -708,7 +708,7 @@ def _image_block(img_bytes: bytes, max_side: int = 1568, quality: int = 85) -> D
 
 
 def _audio_blocks(path: Path, start: float, max_seconds: float) -> tuple[List[Dict[str, Any]], str]:
-    """오디오를 Gemini 가 받을 수 있는 16kHz 모노 MP3/WAV 로 바꿔 인라인 전달."""
+    """오디오를 16kHz 모노 MP3/WAV 로 바꿔 인라인(data URI) 전달."""
     dur = _probe_duration(path)
     start = max(0.0, float(start or 0))
     take = max(1.0, min(float(max_seconds or 300), 600.0))   # 최대 10분
@@ -727,7 +727,8 @@ def _audio_blocks(path: Path, start: float, max_seconds: float) -> tuple[List[Di
         raise RuntimeError(f"오디오가 너무 큽니다({len(data) // 1048576}MB). max_seconds 를 줄이세요.")
     got = min(take, max(0.0, dur - start)) if dur else take
     note = f"오디오 {start:.0f}초부터 {got:.0f}초 분량 (전체 {dur:.0f}초)"
-    return [{"type": "audio", "base64": base64.b64encode(data).decode(), "mime_type": mime}], note
+    # 이 서버는 오디오를 audio_url(data URI)로 받는다(OpenAI 의 input_audio 형식은 처리하지 않는다).
+    return [{"type": "audio_url", "audio_url": {"url": f"data:{mime};base64," + base64.b64encode(data).decode()}}], note
 
 
 def _video_blocks(path: Path, max_frames: int, with_audio: bool, start: float, max_seconds: float

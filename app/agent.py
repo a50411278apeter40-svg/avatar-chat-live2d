@@ -120,11 +120,12 @@ class AvatarAgent:
 
     @staticmethod
     def _make_llm(model: str, temperature: float, streaming: bool) -> ChatOpenAI:
-        # OpenAI API 형식 서버. 키는 내장값이라 입력받지 않는다. thinking 은 최소로(서버가 지원하지 않으면 무시된다).
+        # OpenAI API 형식 서버. 키는 내장값이라 입력받지 않는다.
         return ChatOpenAI(
             model=model, base_url=BASE_URL, api_key=API_KEY, temperature=temperature,
             max_retries=MAX_RETRIES, timeout=TIMEOUT, streaming=streaming,
-            reasoning_effort="minimal",
+            # 이 서버는 reasoning_effort 를 읽지 않고 chat_template_kwargs.enable_thinking(기본 켜짐)을 읽는다. 대화용이라 끈다(첫 글자가 빨라진다).
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
 
     # 도구가 호출되면 같은 큐(다음 문장 시작 시점)에 합류시킨다

@@ -72,8 +72,8 @@ public class GeminiClient {
         body.put("model", model);
         body.put("stream", stream);
         body.put("temperature", temperature);
-        // 대화용 아바타라 깊은 추론이 필요 없다. '생각' 단계를 최소로(서버가 지원하지 않으면 무시된다).
-        body.put("reasoning_effort", "minimal");
+        // 이 서버는 reasoning_effort 를 읽지 않고 chat_template_kwargs.enable_thinking(기본 켜짐)을 읽는다. 대화용이라 끈다(첫 글자가 빨라진다).
+        body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
         body.put("messages", toOpenAiMessages(systemPrompt, history));
         if (tools != null && !tools.isEmpty()) {
             JSONArray arr = new JSONArray();
@@ -93,7 +93,7 @@ public class GeminiClient {
      * 저장된 대화(파트 배열)를 OpenAI 메시지 배열로 바꾼다.
      * - model 의 text → assistant.content, functionCall → assistant.tool_calls(id 가 없으면 만들어 붙인다)
      * - user 의 functionResponse → role:tool(tool_call_id 로 짝을 맞춘다)
-     * - inlineData(이미지/오디오) → image_url(data URI) / input_audio. 생각(thought) 파트는 보내지 않는다.
+     * - inlineData(이미지/오디오) → image_url / audio_url / video_url(모두 data URI). 생각(thought) 파트는 보내지 않는다.
      */
     static JSONArray toOpenAiMessages(String systemPrompt, List<Message> history) throws JSONException {
         JSONArray out = new JSONArray();
@@ -131,8 +131,8 @@ public class GeminiClient {
                     if (mime.startsWith("image/")) {
                         content.put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:" + mime + ";base64," + data)));
                     } else if (mime.startsWith("audio/")) {
-                        String fmt = mime.substring(6); if (fmt.equals("mpeg")) fmt = "mp3"; if (fmt.equals("x-wav")) fmt = "wav";
-                        content.put(new JSONObject().put("type", "input_audio").put("input_audio", new JSONObject().put("data", data).put("format", fmt)));
+                        // 이 서버는 오디오를 audio_url(data URI)로 받는다(OpenAI 의 input_audio 형식은 처리하지 않는다).
+                        content.put(new JSONObject().put("type", "audio_url").put("audio_url", new JSONObject().put("url", "data:" + mime + ";base64," + data)));
                     } else if (mime.startsWith("video/")) {
                         content.put(new JSONObject().put("type", "video_url").put("video_url", new JSONObject().put("url", "data:" + mime + ";base64," + data)));
                     } else {
