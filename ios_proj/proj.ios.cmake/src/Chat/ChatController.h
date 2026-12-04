@@ -2,6 +2,7 @@
 #import "Avatar.h"
 #import "ConversationManager.h"
 #import "Attachments.h"
+#import "GeminiClient.h"
 
 @protocol ChatUi <NSObject>
 - (void)showBubble:(NSString *)text user:(BOOL)user;
