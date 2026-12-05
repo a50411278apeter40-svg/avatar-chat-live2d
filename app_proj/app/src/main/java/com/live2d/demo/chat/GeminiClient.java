@@ -368,7 +368,20 @@ public class GeminiClient {
         for (Tool t : tools) byName.put(t.name(), t);
         java.util.List<String> recent = new java.util.ArrayList<>();        // 같은 호출 반복 감지
         for (int round = 0; round < maxRounds; round++) {
-            Turn turn = streamTurn(systemPrompt, history, tools, l);
+            // 서버 응답을 기다리는 동안 '생각중...': 요청을 보내기 직전에 켜고, 첫 글자가 오거나(오류·취소 포함) 끝나면 반드시 끈다
+            final boolean[] waitOn = {false};
+            if (obs != null) { obs.onWait(true); waitOn[0] = true; }
+            final Listener inner = l;
+            final ToolObserver wobs = obs;
+            Listener wrapped = new Listener() {
+                @Override public void onToken(String t) {
+                    if (waitOn[0] && wobs != null) { wobs.onWait(false); waitOn[0] = false; }
+                    if (inner != null) inner.onToken(t);
+                }
+            };
+            Turn turn;
+            try { turn = streamTurn(systemPrompt, history, tools, wrapped); }
+            finally { if (waitOn[0] && obs != null) { obs.onWait(false); waitOn[0] = false; } }
             all.append(turn.text);
             if (turn.calls.isEmpty()) return all.toString();
             // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가
@@ -418,6 +431,8 @@ public class GeminiClient {
         void onToolEnd(String name, String result);
         /** ReAct 안내: 도구를 여러 개 동시에 쓸 때, 같은 호출이 반복될 때, 횟수 한도에 닿았을 때. */
         void onNote(String message);
+        /** 서버로 요청을 보내고 응답을 기다리는 동안 true(생각 풍선의 '생각중...'), 첫 조각이 오거나 끝나면 false. */
+        void onWait(boolean waiting);
     }
 
     /** 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지). */

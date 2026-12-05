@@ -158,6 +158,31 @@ public class MainActivity extends Activity {
 
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
 
+    private com.live2d.demo.chat.HeadLayout.Head lastHead;           // C++ 렌더러가 화면에서 직접 잰 머리 위치
+    private int headDiagSeen = 0;                                    // DIAG 에서 이미 읽은 줄 수
+
+    /** 렌더러가 보낸 HEADPOS 를 읽어 두고, 생각 풍선·말풍선을 아바타 머리 높이에 맞춘다. */
+    private void placeThoughtAtHead() {
+        if (thoughtView == null || rootLayout == null) return;
+        java.util.List<String> diag = JniBridgeJava.DIAG;
+        if (diag.size() > headDiagSeen) {
+            com.live2d.demo.chat.HeadLayout.Head h = com.live2d.demo.chat.HeadLayout.latest(new java.util.ArrayList<>(diag.subList(headDiagSeen, diag.size())));
+            headDiagSeen = diag.size();
+            if (h != null) lastHead = h;
+        }
+        if (lastHead == null) return;                                // 아직 측정 전이면 기본 위치 그대로
+        int sh = rootLayout.getHeight(), sw = rootLayout.getWidth();
+        if (sh <= 0 || sw <= 0) return;
+        thoughtView.measure(View.MeasureSpec.makeMeasureSpec(sw - dp(98), View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);
+        int totalH = thoughtView.getMeasuredHeight(), bodyH = thoughtView.bodyHeightPx();
+        float hc = lastHead.centerY(sh);
+        int bottomReserve = dp(120);                                  // 하단 입력줄 높이만큼은 비운다
+        com.live2d.demo.chat.HeadLayout.Placement p = com.live2d.demo.chat.HeadLayout.thought(hc, bodyH, totalH, sh, dp(8), bottomReserve);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) thoughtView.getLayoutParams();
+        if (lp.topMargin != p.top) { lp.topMargin = p.top; thoughtView.setLayoutParams(lp); }       // 바꾼 뒤 레이아웃을 다시 요청해 확실히 반영한다
+        thoughtView.setTailY(p.tailY);
+    }
+
     private void buildChatUi() {
         prefs = getSharedPreferences("avatar", MODE_PRIVATE);
         final FrameLayout root = new FrameLayout(this);
@@ -177,6 +202,17 @@ public class MainActivity extends Activity {
         // 생각 풍선(구름): 말풍선은 머리 위 가운데, 생각 풍선은 그 아래 왼쪽에 놓아 서로 겹치지 않게 한다. 꼬리는 아바타(오른쪽)를 가리킨다.
         thoughtView = new com.live2d.demo.chat.ThoughtCloudView(this);
         thoughtView.setTailRight(true);
+        thoughtView.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or2, int ob) {
+                if (r - l != or2 - ol || b - t != ob - ot) uiHandler.post(new Runnable() { public void run() { placeThoughtAtHead(); } });      // 줄이 늘어 풍선 크기가 바뀌면 다시 맞춘다
+            }
+        });
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (thoughtView != null && thoughtView.getVisibility() == View.VISIBLE) placeThoughtAtHead();
+                uiHandler.postDelayed(this, 500);                    // 풍선이 떠 있는 동안 아바타 머리 위치가 바뀌었는지 0.5초마다 확인
+            }
+        }, 1000);
         FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
         tp.topMargin = dp(150); tp.leftMargin = dp(8); tp.rightMargin = dp(90);
         root.addView(thoughtView, tp);
@@ -236,7 +272,10 @@ public class MainActivity extends Activity {
                 public void notice(String m) { Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show(); }
                 public void showThought(String kind, String text) {
                     if (hideThoughtTask != null) uiHandler.removeCallbacks(hideThoughtTask);
-                    thoughtView.add(kind, text);
+                    if (kind.equals("wait_start")) thoughtView.waitStart();            // 서버 응답을 기다리는 동안 '생각중...'
+                    else if (kind.equals("wait_end")) thoughtView.waitEnd();
+                    else thoughtView.add(kind, text);
+                    placeThoughtAtHead();
                 }
                 public void endThoughts(long afterMs) { scheduleHideThought(afterMs); }
             }, avatar, com.live2d.demo.chat.GeminiClient.DEFAULT_MODEL, browserHost(), systemInfo());

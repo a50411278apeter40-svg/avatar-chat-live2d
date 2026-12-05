@@ -212,6 +212,7 @@ public class ChatController {
                             String sum = ReactText.summarizeResult(name, result);
                             thought(sum.startsWith("⚠") ? "warn" : "observe", sum.startsWith("⚠ ") ? sum.substring(2) : sum);
                         }
+                        @Override public void onWait(boolean waiting) { thought(waiting ? "wait_start" : "wait_end", ""); }
                         @Override public void onNote(final String message) {
                             thought("note", message);
                             if (message.endsWith("여기서 마무리해요")) {
@@ -234,7 +235,8 @@ public class ChatController {
 
     /** 생각 풍선에 한 줄 추가(메인 스레드에서 UI 갱신). */
     private void thought(final String kind, final String text) {
-        if (text == null || text.isEmpty()) return;
+        boolean signal = kind.equals("wait_start") || kind.equals("wait_end");          // 대기 신호는 글이 없어도 전달한다
+        if (!signal && (text == null || text.isEmpty())) return;
         main.post(new Runnable() { public void run() { if (!cancelled) ui.showThought(kind, text); } });
     }
 

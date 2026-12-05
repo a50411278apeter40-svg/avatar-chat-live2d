@@ -238,6 +238,10 @@ class Overlay:
         self.model.Resize(*self.size)
         self.model.SetAutoBlink(False)       # 엔진이 담당
         self.model.SetAutoBreath(False)
+        # 머리 위치(창 크기에 대한 비율). 렌더링된 알파에서 측정해 갱신한다(아래 _measure_head). 처음엔 이 모델의 실측값.
+        self._head = {"top": 0.188, "center": 0.381, "chin": 0.574, "cx": 0.523}
+        self._head_for_size = None          # 마지막으로 측정한 창 크기
+        self._head_tries = 0
         step("모델 로드 완료")
 
     def _work_area(self):
@@ -296,9 +300,14 @@ class Overlay:
         self.model.Resize(w, h)
 
     def head_anchor(self) -> tuple[int, int]:
-        """말풍선을 띄울 화면 좌표(머리 위 중앙, 화면 픽셀)."""
+        """말풍선을 띄울 화면 좌표(머리끝 바로 위, 머리 가로 중심, 화면 픽셀)."""
         wx, wy = glfw.get_window_pos(self.window)
-        return wx + self.size[0] // 2, wy + int(self.size[1] * 0.10)
+        return wx + int(self.size[0] * self._head["cx"]), wy + int(self.size[1] * self._head["top"])
+
+    def head_center(self) -> tuple[int, int]:
+        """생각 풍선 꼬리가 가리킬 화면 좌표(머리 중심, 화면 픽셀)."""
+        wx, wy = glfw.get_window_pos(self.window)
+        return wx + int(self.size[0] * self._head["cx"]), wy + int(self.size[1] * self._head["center"])
 
     def window_rect(self) -> tuple[int, int, int, int]:
         wx, wy = glfw.get_window_pos(self.window)
@@ -319,7 +328,49 @@ class Overlay:
 
     def end_frame(self):
         self.model.Draw()
+        # 창 크기가 바뀌었거나 처음 몇 프레임엔 그려진 그림에서 머리 위치를 다시 잰다(모델·크기가 달라도 풍선이 머리에 맞는다).
+        if self._head_for_size != tuple(self.size) and self._head_tries < 12:
+            self._head_tries += 1
+            try:
+                if self._measure_head():
+                    self._head_for_size = tuple(self.size); self._head_tries = 0
+            except Exception:
+                self._head_tries = 12                       # 읽기가 안 되는 환경은 포기하고 기본 비율을 쓴다
         glfw.swap_buffers(self.window)
+
+    # 머리 비율: 모델이 그려진 높이(머리끝~발끝)에 대한 비율. 이 모델에서 피부색(얼굴) 분석으로 확인한 값:
+    # 머리끝 y79, 이마 y110, 턱 끝 y≈238 (창 420 기준) → 머리 중심은 머리끝에서 모델 높이의 약 23.8% 아래, 턱은 약 46.6% 아래.
+    HEAD_CENTER_K = 0.238
+    HEAD_CHIN_K = 0.466
+
+    def _measure_head(self) -> bool:
+        """방금 그린 프레임에서 '머리끝'과 '모델이 그려진 아래 끝'만 잰다(윤곽은 안정적이다). 머리 중심·턱은 그 높이에 고정 비율을 곱해 구한다.
+        (폭 프로필로 목을 찾는 방식은 어깨·땋은 머리 때문에 창 크기마다 값이 흔들려 쓰지 않는다.) 성공하면 True."""
+        from OpenGL.GL import glReadPixels, GL_RGBA, GL_UNSIGNED_BYTE
+        import numpy as _np
+        fw, fh = glfw.get_framebuffer_size(self.window)
+        if fw < 40 or fh < 40:
+            return False
+        raw = glReadPixels(0, 0, fw, fh, GL_RGBA, GL_UNSIGNED_BYTE)
+        img = _np.frombuffer(raw, dtype=_np.uint8).reshape(fh, fw, 4)[::-1]               # 위가 0 이 되게 뒤집는다
+        if self.mode in ("solid", "colorkey"):
+            # 불투명 배경이면 알파가 전부 255 라서 배경색과 다른 픽셀을 모델로 본다
+            bg = _np.array([int(round(c * 255)) for c in self.bg[:3]], dtype=_np.int16)
+            a = _np.abs(img[:, :, :3].astype(_np.int16) - bg).sum(axis=2) > 30
+        else:
+            a = img[:, :, 3] > 40
+        rows = a.sum(axis=1)
+        ys = _np.nonzero(rows > 0)[0]
+        if len(ys) < fh * 0.2:
+            return False                                       # 아직 모델이 안 그려졌다
+        top, bot = int(ys[0]), int(ys[-1])
+        span = bot - top
+        if span < fh * 0.2:
+            return False
+        head_xs = _np.nonzero(a[top:top + max(2, int(span * self.HEAD_CHIN_K))])[1]       # 머리(턱까지) 구간의 가로 중심
+        self._head = {"top": top / fh, "center": (top + span * self.HEAD_CENTER_K) / fh,
+                      "chin": (top + span * self.HEAD_CHIN_K) / fh, "cx": float(head_xs.mean()) / fw}
+        return True
 
     def close(self):
         try:

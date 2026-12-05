@@ -130,6 +130,51 @@ void LAppMinimumLive2DManager::OnUpdate() const
     if (s_first) JniBridgeC::Trace("9.첫 프레임 Draw");
     model->Draw(projection);
 
+    // HEADPOS: 그려진 화면에서 모델의 머리끝·아래 끝·가로 중심을 비율로 재서 자바(생각 풍선 위치)로 보낸다.
+    // 배경이 불투명 검정이라 '검정과 다른 픽셀'을 모델로 본다(파이썬 판의 solid 모드와 같은 방법, 임계값 20~120 에서 같은 결과를 확인).
+    // 부담을 줄이려고 처음 30프레임 중 몇 번과 화면 크기가 바뀔 때만 읽는다.
+    {
+        static int s_hp_frame = 0, s_hp_w = 0, s_hp_h = 0, s_hp_ok = 0;
+        s_hp_frame++;
+        bool sizeChanged = (width != s_hp_w || height != s_hp_h);
+        if (sizeChanged) { s_hp_w = width; s_hp_h = height; s_hp_frame = 0; s_hp_ok = 0; }
+        if (width > 40 && height > 40 && s_hp_ok < 3 && (s_hp_frame == 5 || s_hp_frame == 15 || s_hp_frame == 30))
+        {
+            std::vector<unsigned char> px((size_t)width * height * 4);
+            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            int top = -1, bot = -1; long long sx = 0, sn = 0;
+            std::vector<int> rowCount(height, 0);
+            for (int gy = 0; gy < height; gy++)                       // GL 은 아래 행이 0 이다
+            {
+                const unsigned char* row = &px[(size_t)gy * width * 4];
+                int cnt = 0;
+                for (int x = 0; x < width; x += 2)                    // 가로는 2칸마다만 본다
+                    if ((int)row[x * 4] + row[x * 4 + 1] + row[x * 4 + 2] > 40) cnt++;
+                rowCount[gy] = cnt;
+            }
+            for (int gy = height - 1; gy >= 0; gy--)                  // 화면 위에서부터(= GL 행 번호가 큰 쪽부터) 처음 2칸 이상 그려진 행
+                if (rowCount[gy] >= 2) { top = height - 1 - gy; break; }
+            for (int gy = 0; gy < height; gy++)
+                if (rowCount[gy] >= 2) { bot = height - 1 - gy; break; }
+            if (top >= 0 && bot > top && (bot - top) > height / 30)      // 모델이 작게 그려져도(폭 기준 스케일) 측정한다: 화면 높이의 3% 넘으면
+            {
+                int headEnd = top + (int)((bot - top) * 0.466f);       // 머리(턱까지) 구간의 가로 중심
+                for (int ty = top; ty < headEnd && ty < height; ty += 2)
+                {
+                    const unsigned char* row = &px[(size_t)(height - 1 - ty) * width * 4];
+                    for (int x = 0; x < width; x += 2)
+                        if ((int)row[x * 4] + row[x * 4 + 1] + row[x * 4 + 2] > 40) { sx += x; sn++; }
+                }
+                float cx = sn > 0 ? (float)sx / (float)sn / (float)width : 0.5f;
+                char buf[160];
+                snprintf(buf, sizeof(buf), "HEADPOS top=%.4f bottom=%.4f cx=%.4f w=%d h=%d", (float)top / height, (float)bot / height, cx, width, height);
+                JniBridgeC::ReportDiag(buf);
+                JniBridgeC::Trace(buf);
+                s_hp_ok++;
+            }
+        }
+    }
+
     // FRAMEDUMP: 디버그용. 60번째 프레임에서 화면을 90x200 으로 줄여 base64 로 trace 파일에 기록(에뮬레이터 시험에서 복원해 확인)
     static int s_frame = 0; s_frame++;
     if (s_frame == 3 && width > 0 && height > 0)

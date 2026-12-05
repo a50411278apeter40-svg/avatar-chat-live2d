@@ -106,6 +106,7 @@ class NullOverlay:
     def close(self): pass
     def resize(self, w, h): pass
     def head_anchor(self): return (self.size[0] // 2, 120)
+    def head_center(self): return (self.size[0] // 2, 160)
     def window_rect(self):
         try:
             import tkinter as _tk
@@ -530,7 +531,12 @@ class App:
             if not self.player.busy:
                 self.engine.set_speaking(False)
         elif kind == "thought":
-            self.thought.add(ev[1], ev[2])                 # 추론·도구 사용·결과 → 구름 모양 생각 풍선(TTS 로 읽지 않는다)
+            if ev[1] == "wait_start":
+                self.thought.wait_start()                  # 서버 응답을 기다리는 동안 '생각중...'
+            elif ev[1] == "wait_end":
+                self.thought.wait_end()
+            else:
+                self.thought.add(ev[1], ev[2])             # 추론·도구 사용·결과 → 구름 모양 생각 풍선(TTS 로 읽지 않는다)
         elif kind == "turn_done":
             self._pending_turn_done = True
         elif kind == "stt_status":
@@ -597,7 +603,7 @@ class App:
         self.overlay.end_frame()                           # Draw
 
         self.bubble.set_anchor(*self.overlay.head_anchor())
-        self.thought.set_anchor(*self.overlay.head_anchor(), self.overlay.window_rect())
+        self.thought.set_anchor(*self.overlay.head_anchor(), self.overlay.window_rect(), self.overlay.head_center())
         self._place_input()
 
         if self._pending_turn_done and not self.player.busy:

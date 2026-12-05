@@ -36,6 +36,19 @@ public class ThoughtCloudView extends View {
     private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final float dp;
     private boolean tailRight = false;               // 꼬리가 오른쪽(아바타가 풍선 오른쪽에 있음)
+    private float tailY = -1f;                       // 꼬리 첫 동그라미의 풍선 안 세로 위치(px). 음수면 풍선 아래(기본). 머리 높이에 맞출 때 설정한다.
+    private boolean waiting = false;                 // 서버 응답을 기다리는 중이면 맨 아래에 '생각중...' 임시 줄(기록에 남지 않는다)
+    private int dots = 3;                            // 점 개수 애니메이션(1~3)
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable dotTick = new Runnable() {
+        @Override public void run() {
+            if (!waiting) return;
+            dots = dots % 3 + 1;                     // 1→2→3→1 …
+            requestLayout(); invalidate();
+            ui.postDelayed(this, 400);
+        }
+    };
+    public static final String WAIT_TEXT = "생각중";
 
     // 레이아웃 결과(onMeasure 에서 계산)
     private final List<StaticLayout> layouts = new ArrayList<>();
@@ -61,6 +74,7 @@ public class ThoughtCloudView extends View {
             case "act": return "🔧";
             case "observe": return "👀";
             case "warn": return "⚠";
+            case "wait": return "💭";
             default: return "ℹ";
         }
     }
@@ -71,6 +85,7 @@ public class ThoughtCloudView extends View {
             case "act": return 0xFF1F5F8B;
             case "observe": return 0xFF3D6B4F;
             case "warn": return 0xFF9A4A1C;
+            case "wait": return 0xFF7A6FB0;
             default: return 0xFF6B6F80;
         }
     }
@@ -92,6 +107,8 @@ public class ThoughtCloudView extends View {
     /** 다음 질문은 새 생각으로 시작한다. */
     public void clear() {
         lines.clear();
+        waiting = false;
+        ui.removeCallbacks(dotTick);
         setVisibility(GONE);
     }
 
@@ -102,12 +119,51 @@ public class ThoughtCloudView extends View {
 
     public int lineCount() { return lines.size(); }
 
+    /** 화면에 그릴 줄: 기록된 줄 + (응답 대기 중이면) 점이 움직이는 '생각중...' 임시 줄. */
+    private List<Line> visibleLines() {
+        if (!waiting) return lines;
+        List<Line> out = new ArrayList<>(lines);
+        StringBuilder sb = new StringBuilder(WAIT_TEXT);
+        for (int i = 0; i < dots; i++) sb.append('.');
+        out.add(new Line("wait", sb.toString()));
+        return out;
+    }
+
+    /** 사용자 요청을 서버로 보내고 응답을 기다리기 시작: '생각중...' 을 보인다. 메인 스레드에서 호출. */
+    public void waitStart() {
+        if (waiting) return;
+        waiting = true; dots = 3;
+        setVisibility(VISIBLE);
+        requestLayout(); invalidate();
+        ui.removeCallbacks(dotTick);
+        ui.postDelayed(dotTick, 400);
+    }
+
+    /** 응답(첫 글자·도구 호출)이 왔다: '생각중...' 을 지운다. 보여 줄 내용이 하나도 없으면 풍선도 닫는다. */
+    public void waitEnd() {
+        if (!waiting) return;
+        waiting = false;
+        ui.removeCallbacks(dotTick);
+        if (lines.isEmpty()) setVisibility(GONE);
+        else { requestLayout(); invalidate(); }
+    }
+
+    public boolean isWaiting() { return waiting; }
+
+    /** 꼬리가 가리킬 높이(풍선 안 px). 음수면 풍선 아래(기본). */
+    public void setTailY(float y) {
+        if (Math.abs(y - tailY) > 1f) { tailY = y; invalidate(); }
+    }
+
+    /** 풍선 몸통 높이(px): 화면 위치를 정할 때 쓴다(머리 중심이 몸통의 위쪽 40% 에 오게). */
+    public int bodyHeightPx() { return bodyH; }
+
     @Override protected void onMeasure(int wSpec, int hSpec) {
         int maxW = MeasureSpec.getMode(wSpec) == MeasureSpec.UNSPECIFIED ? (int) (320 * dp) : MeasureSpec.getSize(wSpec);
         int textW = Math.max((int) (140 * dp), maxW - (int) (padX * 2 + tailW));
         layouts.clear();
         int th = 0, tw = 0;
-        for (Line l : lines) {
+        for (Line l : visibleLines()) {
             TextPaint p = l.kind.equals("think") ? thinkPaint : textPaint;
             StaticLayout sl = StaticLayout.Builder.obtain(icon(l.kind) + " " + l.text, 0, (icon(l.kind) + " " + l.text).length(), p, textW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL).build();
@@ -122,7 +178,8 @@ public class ThoughtCloudView extends View {
     }
 
     @Override protected void onDraw(Canvas c) {
-        if (lines.isEmpty() || layouts.size() != lines.size()) return;
+        List<Line> vis = visibleLines();
+        if (vis.isEmpty() || layouts.size() != vis.size()) return;
         float bx = tailRight ? 0 : tailW;                       // 꼬리가 왼쪽이면 구름을 오른쪽으로 민다
         // 구름: 테두리색으로 크게 → 채움색으로 살짝 작게
         List<CloudShape.Oval> ell = CloudShape.ellipses(bodyW, bodyH, 7);
@@ -132,8 +189,8 @@ public class ThoughtCloudView extends View {
         for (CloudShape.Oval o : ell) { r.set((float) (bx + o.x0 + in), (float) (o.y0 + in), (float) (bx + o.x1 - in), (float) (o.y1 - in)); c.drawOval(r, fillPaint); }
         // 글
         float y = padY;
-        for (int i = 0; i < lines.size(); i++) {
-            Line l = lines.get(i);
+        for (int i = 0; i < vis.size(); i++) {
+            Line l = vis.get(i);
             TextPaint p = l.kind.equals("think") ? thinkPaint : textPaint;
             p.setColor(color(l.kind));
             c.save();
@@ -142,14 +199,16 @@ public class ThoughtCloudView extends View {
             c.restore();
             y += layouts.get(i).getHeight() + 3 * dp;
         }
-        // 꼬리: 점점 작아지는 동그라미 3개(아바타 쪽 아래로)
-        float baseY = bodyH - 6 * dp;
-        float[][] spec = {{9f, 0.62f, 4f}, {6.5f, 0.36f, 20f}, {4f, 0.12f, 33f}};
+        // 꼬리: 점점 작아지는 동그라미 3개. 머리 높이(tailY)를 향해 풍선 옆면에서 아바타 쪽으로 이어진다(만화의 생각 풍선).
+        float ty = tailY >= 0 ? tailY : bodyH - 6 * dp;
+        ty = Math.min(Math.max(ty, 16 * dp), bodyH - 16 * dp);                 // 풍선 몸통 세로 범위 안으로
+        float[][] spec = {{9f, 0.66f}, {6.5f, 0.38f}, {4f, 0.12f}};
         Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-        for (float[] s : spec) {
-            float rr = s[0] * dp;
-            float cx = tailRight ? bodyW + tailW * (1 - s[1]) : tailW * s[1];
-            float cy = baseY + s[2] * dp;
+        for (int k = 0; k < spec.length; k++) {
+            float[] sp = spec[k];
+            float rr = sp[0] * dp;
+            float cx = tailRight ? bodyW + tailW * (1 - sp[1]) : tailW * sp[1];
+            float cy = ty + k * 3 * dp;                                          // 아바타에 가까울수록 살짝 아래로
             ring.setStyle(Paint.Style.FILL); ring.setColor(0xFFF3F0FF); c.drawCircle(cx, cy, rr, ring);
             ring.setStyle(Paint.Style.STROKE); ring.setStrokeWidth(2f * dp); ring.setColor(0xFFB9AEE6); c.drawCircle(cx, cy, rr, ring);
         }

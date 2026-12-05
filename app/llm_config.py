@@ -5,7 +5,7 @@ BASE_URL = os.environ.get("AVATAR_LLM_BASE_URL", "https://peterpeter8585-ai-work
 API_KEY = os.environ.get("AVATAR_LLM_API_KEY", "1234")
 MODEL = os.environ.get("AVATAR_LLM_MODEL", "google/gemma-4-E4B-it")
 TIMEOUT = 300          # 서버가 GPU 를 깨우는 동안 첫 응답이 늦을 수 있다
-MAX_RETRIES = 2
+MAX_RETRIES = 0         # 서버 오류(GPU 한도 등)는 같은 요청을 다시 보내도 같아서 자동 재시도하지 않는다(사용자가 7초씩 기다리게 되므로). 재시도는 앱이 상황을 보고 직접 한다
 
 
 def explain_error(e: BaseException) -> str:

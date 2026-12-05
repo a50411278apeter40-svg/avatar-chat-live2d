@@ -279,7 +279,7 @@ class AvatarAgent:
         spoken_all: List[str] = []
 
         def thought(kind: str, text: str):
-            if on_thought and text:
+            if on_thought and (text or kind in ("wait_start", "wait_end")):      # 대기 신호는 글이 없어도 전달한다
                 try:
                     on_thought(kind, text)
                 except Exception:
@@ -299,16 +299,25 @@ class AvatarAgent:
         for _round in range(MAX_TOOL_ROUNDS + 1):
             msgs = [self.system] + self.chat.for_model()
             final: Optional[AIMessageChunk] = None
-            for chunk in self.llm.stream(msgs):
-                if self._cancel.is_set():
-                    break
-                final = chunk if final is None else final + chunk
-                t = _text_of(chunk)
-                if t:
-                    if on_token:
-                        on_token(t)
-                    for seg in self._parser.feed(t):
-                        emit(seg)
+            thought("wait_start", "")                       # 서버로 요청을 보냈다: 응답이 올 때까지 생각 풍선에 '생각중...'
+            waiting = True
+            try:
+                for chunk in self.llm.stream(msgs):
+                    if waiting:                             # 첫 조각이 왔다(서버는 도구가 있으면 한 번에 보낸다)
+                        thought("wait_end", "")
+                        waiting = False
+                    if self._cancel.is_set():
+                        break
+                    final = chunk if final is None else final + chunk
+                    t = _text_of(chunk)
+                    if t:
+                        if on_token:
+                            on_token(t)
+                        for seg in self._parser.feed(t):
+                            emit(seg)
+            finally:
+                if waiting:                                 # 오류·취소·빈 응답으로 끝나도 '생각중...' 이 남지 않게
+                    thought("wait_end", "")
             if self._cancel.is_set() or final is None:
                 break
 
