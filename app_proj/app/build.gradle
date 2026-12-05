@@ -1,5 +1,6 @@
 plugins {
     id 'com.android.application'
+    id 'com.chaquo.python'
 }
 
 android {
@@ -49,6 +50,14 @@ android {
         assets.srcDir "../../model_assets"                                  // 사용자 모델 (Mahiro/)
         assets.srcDir "../../sdk/Samples/OpenGL/Shaders/StandardES"
         assets.srcDir "../../sdk/Framework/src/Rendering/OpenGL/Shaders/StandardES"
+    }
+}
+
+// 폰 안의 파이썬(Chaquopy): 파이썬 3.12 는 64비트(arm64-v8a)만 지원하고 현재 앱도 arm64-v8a 만 빌드하므로 맞다.
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        // 표준 라이브러리만 쓰는 실행기라 pip 패키지는 넣지 않는다(앱 크기를 아낀다). 필요하면 여기에 install("numpy") 같은 줄을 추가한다.
     }
 }
 

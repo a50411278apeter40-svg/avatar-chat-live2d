@@ -7,6 +7,7 @@ import android.os.Looper;
 import com.live2d.demo.chat.tools.AvatarTools;
 import com.live2d.demo.chat.tools.BrowserTools;
 import com.live2d.demo.chat.tools.FileTools;
+import com.live2d.demo.JniBridgeJava;
 import com.live2d.demo.chat.tools.MoreTools;
 import com.live2d.demo.chat.tools.SystemTools;
 import com.live2d.demo.chat.tools.WebTools;
@@ -66,6 +67,8 @@ public class ChatController {
         tools.addAll(FileTools.build(work));
         tools.addAll(WebTools.build());
         tools.addAll(MoreTools.build(new MoreTools.FilesDir() { public File get() { return convs.filesDir(convs.currentId()); } }));   // 올린 파일 3 + 추가 9
+        try { tools.add(new com.live2d.demo.chat.tools.PythonTool(new ChaquopyEngine(this.ctx, new File(ctx.getFilesDir(), "workspace")))); }                          // Python_REPL: 폰 안의 진짜 파이썬(Chaquopy)
+        catch (Throwable e) { JniBridgeJava.DIAG.add("파이썬 도구 등록 실패: " + e); }
         tools.addAll(SystemTools.build(sysInfo));
         tools.addAll(AvatarTools.build(avatar, new AvatarTools.Dispatcher() { public void post(Runnable r) { main.post(r); } }));
         if (browserHost != null) tools.addAll(BrowserTools.build(browserHost));

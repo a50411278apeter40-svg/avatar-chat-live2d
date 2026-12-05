@@ -11,6 +11,8 @@ buildscript {
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:8.9.1'
+        // 폰에서 파이썬 코드를 실행하는 도구용(Chaquopy: 실제 CPython 을 앱에 넣는다. 무료·오픈소스 MIT, AGP 7.3~9.5 지원)
+        classpath 'com.chaquo.python:gradle:17.2.0'
 
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files
