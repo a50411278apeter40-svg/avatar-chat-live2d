@@ -164,14 +164,14 @@ public class MainActivity extends Activity {
     /** 렌더러가 보낸 HEADPOS 를 읽어 두고, 생각 풍선·말풍선을 아바타 머리 높이에 맞춘다. */
     private void placeThoughtAtHead() {
         if (thoughtView == null || rootLayout == null) return;
+        int sh = rootLayout.getHeight(), sw = rootLayout.getWidth();
         java.util.List<String> diag = JniBridgeJava.DIAG;
         if (diag.size() > headDiagSeen) {
             com.live2d.demo.chat.HeadLayout.Head h = com.live2d.demo.chat.HeadLayout.latest(new java.util.ArrayList<>(diag.subList(headDiagSeen, diag.size())));
             headDiagSeen = diag.size();
-            if (h != null) lastHead = h;
+            if (h != null) { lastHead = h; android.util.Log.i("AvatarDIAG", "HEADPOS 수신 top=" + h.top + " bottom=" + h.bottom + " cx=" + h.cx + " 화면=" + sw + "x" + sh); }
         }
         if (lastHead == null) return;                                // 아직 측정 전이면 기본 위치 그대로
-        int sh = rootLayout.getHeight(), sw = rootLayout.getWidth();
         if (sh <= 0 || sw <= 0) return;
         thoughtView.measure(View.MeasureSpec.makeMeasureSpec(sw - dp(98), View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);
         int totalH = thoughtView.getMeasuredHeight(), bodyH = thoughtView.bodyHeightPx();

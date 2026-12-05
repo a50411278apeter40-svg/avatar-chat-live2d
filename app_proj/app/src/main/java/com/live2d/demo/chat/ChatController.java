@@ -67,7 +67,8 @@ public class ChatController {
         tools.addAll(FileTools.build(work));
         tools.addAll(WebTools.build());
         tools.addAll(MoreTools.build(new MoreTools.FilesDir() { public File get() { return convs.filesDir(convs.currentId()); } }));   // 올린 파일 3 + 추가 9
-        try { tools.add(new com.live2d.demo.chat.tools.PythonTool(new ChaquopyEngine(this.ctx, new File(ctx.getFilesDir(), "workspace")))); }                          // Python_REPL: 폰 안의 진짜 파이썬(Chaquopy)
+        final com.live2d.demo.chat.tools.PythonTool pyTool;
+        try { pyTool = new com.live2d.demo.chat.tools.PythonTool(new ChaquopyEngine(this.ctx, new File(ctx.getFilesDir(), "workspace"))); tools.add(pyTool); selfCheckPython(pyTool); }                          // Python_REPL: 폰 안의 진짜 파이썬(Chaquopy)
         catch (Throwable e) { JniBridgeJava.DIAG.add("파이썬 도구 등록 실패: " + e); }
         tools.addAll(SystemTools.build(sysInfo));
         tools.addAll(AvatarTools.build(avatar, new AvatarTools.Dispatcher() { public void post(Runnable r) { main.post(r); } }));
@@ -237,6 +238,26 @@ public class ChatController {
     }
 
     /** 생각 풍선에 한 줄 추가(메인 스레드에서 UI 갱신). */
+    /** 앱을 연 뒤 8초쯤 지나 백그라운드에서 파이썬이 정말 도는지 한 번 확인하고 결과를 진단 기록에 남긴다(에뮬레이터 시험에서 로그로 확인한다). 사용자 화면·시작 속도에는 영향이 없다. */
+    private void selfCheckPython(final com.live2d.demo.chat.tools.PythonTool t) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Thread.sleep(8000);
+                    long t0 = System.currentTimeMillis();
+                    String a = t.run(new JSONObject().put("query", "print(6*7)"));
+                    long t1 = System.currentTimeMillis();
+                    String b = t.run(new JSONObject().put("query", "while True: pass").put("timeout_seconds", 1.0));
+                    long t2 = System.currentTimeMillis();
+                    String c = t.run(new JSONObject().put("query", "open('selfcheck.txt','w').write('ok')\nimport os\nprint(os.path.exists('selfcheck.txt'), WORKDIR)"));
+                    String line = "PYSELFCHECK 1+1=" + a.trim() + " (" + (t1 - t0) + "ms) | 무한루프=" + b.trim().replace('\n', ' ') + " (" + (t2 - t1) + "ms) | 파일=" + c.trim().replace('\n', ' ') + " | info=" + t.info();
+                    JniBridgeJava.DIAG.add(line);
+                    android.util.Log.i("AvatarDIAG", line);                        // 에뮬레이터 시험이 logcat 에서 읽는다
+                } catch (Throwable e) { String m = "PYSELFCHECK 실패 " + e; JniBridgeJava.DIAG.add(m); android.util.Log.e("AvatarDIAG", m); }
+            }
+        }, "py-selfcheck").start();
+    }
+
     private void thought(final String kind, final String text) {
         boolean signal = kind.equals("wait_start") || kind.equals("wait_end");          // 대기 신호는 글이 없어도 전달한다
         if (!signal && (text == null || text.isEmpty())) return;
