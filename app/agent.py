@@ -7,6 +7,7 @@
 from __future__ import annotations
 import os
 import threading
+import time
 from typing import Callable, List, Optional
 
 from langchain_core.messages import (AIMessage, AIMessageChunk, BaseMessage,
@@ -24,6 +25,7 @@ from prompts import build_system_prompt
 from stream_parser import Segment, StreamParser, strip_tags
 
 DEFAULT_MODEL = MODEL
+HOLD_LIMIT_S = 0.8        # 말 문장을 '도구를 부르는 응답인지' 알기 위해 잡아 두는 최대 시간(초). 한 번에 응답하는 서버는 그 안에 다 오고, 진짜 스트리밍이면 최대 이만큼만 늦어진다
 MAX_TOOL_ROUNDS = 40   # ReAct: 생각 -> 도구 -> 관찰을 이 횟수까지 이어 간다(화면 조작·조사·코딩은 수십 단계가 필요하다)
 REPEAT_LIMIT = 3       # 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지)
 
@@ -275,7 +277,7 @@ class AvatarAgent:
         first_text = user_text
         content = message_content(user_text, atts) if atts else user_text
         self.chat.add(HumanMessage(content=content, additional_kwargs={"atts": atts, "shown": user_text} if atts else {}))
-        self._parser = StreamParser()
+        self._parser = StreamParser(tool_names=tuple(self._tool_map.keys()))
         spoken_all: List[str] = []
 
         def thought(kind: str, text: str):
@@ -285,19 +287,54 @@ class AvatarAgent:
                 except Exception:
                     pass                                   # 화면 표시 오류가 대화를 멈추게 하지 않는다
 
-        def emit(seg: Segment):
-            if seg.kind == "think":                        # [think:...] 는 말하지 않고 생각 풍선에만
-                thought("think", seg.text)
-                return
+        held: List[Segment] = []                           # 이번 서버 응답의 말 문장(도구 호출 여부가 정해질 때까지 보류)
+
+        def say(seg: Segment):
             if seg.text:
                 spoken_all.append(seg.text)
             on_segment(seg)
+
+        def emit(seg: Segment):
+            # 말 문장은 응답이 끝나 '도구를 부르는 응답인지' 알 때까지 잡아 둔다. 도구를 부르면서 한 말은
+            # 사용자에게 할 답이 아니라 '도구를 쓰겠다'는 추론이라(모델이 [think:] 를 안 쓰고 평문으로 쓰는 일이 있다) 생각 풍선으로 보낸다.
+            # 생각 문장도 같은 줄에 순서대로 쌓아 풍선에서 읽는 순서가 뒤바뀌지 않게 한다.
+            # 단, 앞에 보류 중인 말이 없으면 [think:] 정식 생각은 바로 풍선으로 보낸다(반응이 빠르게).
+            if seg.kind == "think" and not held:
+                thought("think", seg.text)
+                return
+            if stream_open[0] and seg.kind != "think":      # 보류 상한을 넘긴 진짜 스트리밍 응답: 기다리지 않고 바로 말한다
+                say(seg)
+                return
+            if not held and not hold_since[0]:
+                hold_since[0] = time.monotonic()
+            held.append(seg)
+
+        hold_since = [0.0]                                 # 보류가 시작된 시각(0 이면 보류 중인 말 없음)
+        stream_open = [False]                              # True 면 상한을 넘겨 '진짜 스트리밍 응답' 으로 보고 이번 응답은 더 보류하지 않는다
+
+        def release(has_calls: bool):
+            """보류한 문장을 순서대로 내보낸다. 도구 호출이 있으면 말도 생각으로, 없으면 말은 말로·생각은 생각으로."""
+            hold_since[0] = 0.0
+            segs = list(held); held.clear()
+            carry: List[dict] = []
+            for sg in segs:
+                if sg.kind == "think":
+                    thought("think", sg.text)
+                elif has_calls:
+                    carry += sg.actions                      # 이 문장에 붙었던 표정·동작은 버리지 않고 다음 말에 붙인다
+                    if sg.text:
+                        thought("think", sg.text)
+                else:
+                    say(sg)
+            for a in carry:
+                self._parser.add_action(a)
 
         recent_calls: List[str] = []                       # 같은 호출 반복 감지
         hit_limit = True
 
         for _round in range(MAX_TOOL_ROUNDS + 1):
             msgs = [self.system] + self.chat.for_model()
+            stream_open[0] = False; hold_since[0] = 0.0
             final: Optional[AIMessageChunk] = None
             thought("wait_start", "")                       # 서버로 요청을 보냈다: 응답이 올 때까지 생각 풍선에 '생각중...'
             waiting = True
@@ -306,6 +343,7 @@ class AvatarAgent:
                     if waiting:                             # 첫 조각이 왔다(서버는 도구가 있으면 한 번에 보낸다)
                         thought("wait_end", "")
                         waiting = False
+                        hold_since[0] = time.monotonic()    # 보류 상한은 '첫 조각이 도착한 때'부터 센다(문장이 확정된 때부터 세면 느린 서버에서 누적된다)
                     if self._cancel.is_set():
                         break
                     final = chunk if final is None else final + chunk
@@ -315,6 +353,11 @@ class AvatarAgent:
                             on_token(t)
                         for seg in self._parser.feed(t):
                             emit(seg)
+                    # 보류 상한: 이만큼 기다려도 도구 호출이 없으면 말로 풀고, 이번 응답은 더 보류하지 않는다(진짜 스트리밍 서버)
+                    if held and not stream_open[0] and hold_since[0] and time.monotonic() - hold_since[0] >= HOLD_LIMIT_S:
+                        if not (getattr(final, "tool_calls", None) or getattr(final, "tool_call_chunks", None)):
+                            stream_open[0] = True
+                            release(False)
             finally:
                 if waiting:                                 # 오류·취소·빈 응답으로 끝나도 '생각중...' 이 남지 않게
                     thought("wait_end", "")
@@ -322,6 +365,9 @@ class AvatarAgent:
                 break
 
             calls = getattr(final, "tool_calls", None) or []
+            for seg in self._parser.flush():              # 남은 글자도 문장으로 확정한 뒤 한꺼번에 판정한다
+                emit(seg)
+            release(bool(calls))
             self.chat.add(AIMessage(content=final.content, tool_calls=calls))
             if not calls:
                 hit_limit = False
@@ -353,10 +399,11 @@ class AvatarAgent:
                 self._trim_old_images()
         if hit_limit and not self._cancel.is_set():
             thought("note", f"도구를 {MAX_TOOL_ROUNDS}번 써서 여기서 마무리해요")
-            emit(Segment(text="여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요."))
+            say(Segment(text="여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요."))   # 도구 호출이 아닌 마무리 멘트라 바로 말한다
 
         for seg in self._parser.flush():
             emit(seg)
+        release(False)                                  # 취소·오류 등으로 보류 중이던 문장이 남았다면 말로 내보낸다(말이 사라지지 않게)
         self._parser = None
         self.chat.commit()                              # 한 턴 끝: 상태 저장
         self.store.touch(cid, len(self.chat.messages), first_text)       # 목록 갱신 + 새 대화면 첫 질문으로 제목

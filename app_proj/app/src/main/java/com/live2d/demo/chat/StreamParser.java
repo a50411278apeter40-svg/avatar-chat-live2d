@@ -33,6 +33,50 @@ public class StreamParser {
     private static final int MAX_THINK = 1200;          // 생각 하나의 최대 길이(넘으면 거기서 잘라 낸다)
     private static final Pattern THINK_RE = Pattern.compile("\\[think:(?:[^\\[\\]]|\\[[^\\[\\]]*\\])*\\]?", Pattern.DOTALL);
 
+    // ---- 안전망: 모델이 [think:] 태그 없이 추론·도구 호출을 평문으로 써 버릴 때 말풍선·TTS 로 새지 않게 한다(파이썬 stream_parser.looks_like_reasoning 과 같은 규칙).
+    //  A) 도구 호출 문법   : 알려진도구이름(  → 예) datetime_info(action="now")
+    //  B) 계획 어투 + 도구 : 알려진 도구 이름이 들어 있고 '해야겠/사용해서/호출/써서/써야' 같은 계획 어투가 함께 있다.
+    //  사용자 질문을 되짚는 문장("시간을 묻는 질문이네요")만으로는 정상 대화와 구별이 안 돼 판정하지 않는다(오탐 방지).
+    static final String[] PLAN_WORDS = {"해야겠", "사용해서", "사용해야", "사용할게", "사용하겠", "호출", "써서", "써야", "써볼게", "써 볼게", "이용해서", "이용해야", "실행해야", "실행해서", "확인해야겠", "찾아봐야", "찾아봐야겠"};
+
+    private static boolean isNameChar(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; }
+
+    /** name 이 text 안에 단어로 있는지(앞뒤가 이름 글자가 아님). paren 이면 바로 뒤(공백 허용)에 '(' 가 와야 한다. */
+    private static boolean hasName(String text, String name, boolean paren) {
+        int from = 0;
+        while (true) {
+            int i = text.indexOf(name, from);
+            if (i < 0) return false;
+            from = i + 1;
+            if (i > 0 && isNameChar(text.charAt(i - 1))) continue;
+            int e = i + name.length();
+            if (paren) {
+                int k = e; while (k < text.length() && Character.isWhitespace(text.charAt(k))) k++;
+                if (k < text.length() && text.charAt(k) == '(') return true;
+            } else if (e >= text.length() || !isNameChar(text.charAt(e))) return true;
+        }
+    }
+
+    /** 말이 아니라 추론·도구 계획·도구 호출 글이면 true. toolNames: 이 앱에 등록된 도구 이름들. */
+    public static boolean looksLikeReasoning(String text, java.util.Collection<String> toolNames) {
+        if (text == null || text.isEmpty() || toolNames == null || toolNames.isEmpty()) return false;
+        boolean mentioned = false;
+        for (String n : toolNames) {
+            if (n == null || n.isEmpty()) continue;
+            if (hasName(text, n, true)) return true;                 // A
+            if (!mentioned && hasName(text, n, false)) mentioned = true;
+        }
+        if (mentioned) for (String w : PLAN_WORDS) if (text.contains(w)) return true;   // B
+        return false;
+    }
+
+    /** 생각으로 돌린 문장에 붙었던 표정·동작을 다음 말 문장에 붙이도록 되돌려 놓는다. */
+    public void addPending(List<Action> actions) { pending.addAll(actions); }
+
+    private java.util.Collection<String> toolNames = new ArrayList<>();
+    public StreamParser() { }
+    public StreamParser(java.util.Collection<String> toolNames) { this.toolNames = toolNames == null ? new ArrayList<String>() : new ArrayList<>(toolNames); }
+
     private StringBuilder buf = new StringBuilder();
     private String rawTail = "";
     private List<Action> pending = new ArrayList<>();
@@ -139,6 +183,7 @@ public class StreamParser {
     private Segment make(String text) {
         text = text.replaceAll("\\s+", " ").trim();
         if (text.isEmpty()) return null;
+        if (looksLikeReasoning(text, toolNames)) return new Segment(text, new ArrayList<Action>(), true);   // [think:] 없이 평문으로 추론했다: 말하지 않고 생각 풍선으로(이 문장에 붙을 동작은 다음 말 문장을 위해 남겨 둔다)
         Segment s = new Segment(text, pending);
         pending = new ArrayList<>();
         return s;

@@ -161,7 +161,11 @@ public class MainActivity extends Activity {
     private com.live2d.demo.chat.HeadLayout.Head lastHead;           // C++ 렌더러가 화면에서 직접 잰 머리 위치
     private int headDiagSeen = 0;                                    // DIAG 에서 이미 읽은 줄 수
 
-    /** 렌더러가 보낸 HEADPOS 를 읽어 두고, 생각 풍선·말풍선을 아바타 머리 높이에 맞춘다. */
+    /**
+     * 렌더러가 보낸 HEADPOS 를 읽어 두고 생각 풍선을 아바타 머리에 맞춘다.
+     * 폰은 폭이 좁고 아바타가 화면 폭 거의 전체를 차지해 '옆'에 놓을 공간이 없으니(눈 높이에 두면 얼굴을 덮는다),
+     * 말풍선 아래~머리끝 위의 빈 공간에 놓고 꼬리 동그라미가 아래로 내려와 머리를 향하게 한다.
+     */
     private void placeThoughtAtHead() {
         if (thoughtView == null || rootLayout == null) return;
         int sh = rootLayout.getHeight(), sw = rootLayout.getWidth();
@@ -171,16 +175,33 @@ public class MainActivity extends Activity {
             headDiagSeen = diag.size();
             if (h != null) { lastHead = h; android.util.Log.i("AvatarDIAG", "HEADPOS 수신 top=" + h.top + " bottom=" + h.bottom + " cx=" + h.cx + " 화면=" + sw + "x" + sh); }
         }
-        if (lastHead == null) return;                                // 아직 측정 전이면 기본 위치 그대로
         if (sh <= 0 || sw <= 0) return;
-        thoughtView.measure(View.MeasureSpec.makeMeasureSpec(sw - dp(98), View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);
-        int totalH = thoughtView.getMeasuredHeight(), bodyH = thoughtView.bodyHeightPx();
-        float hc = lastHead.centerY(sh);
-        int bottomReserve = dp(120);                                  // 하단 입력줄 높이만큼은 비운다
-        com.live2d.demo.chat.HeadLayout.Placement p = com.live2d.demo.chat.HeadLayout.thought(hc, bodyH, totalH, sh, dp(8), bottomReserve);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) thoughtView.getLayoutParams();
-        if (lp.topMargin != p.top) { lp.topMargin = p.top; thoughtView.setLayoutParams(lp); }       // 바꾼 뒤 레이아웃을 다시 요청해 확실히 반영한다
-        thoughtView.setTailY(p.tailY);
+        // 측정 전에도 쓸 수 있는 기본값: 이 모델이 폰에서 그려지는 위치(실측: 화면 높이의 30.2%~71.1%, 가로 중심 53%)
+        float topY, botY, cx;
+        if (lastHead != null) { topY = lastHead.topY(sh); botY = lastHead.bottom * sh; cx = lastHead.cxX(sw); }
+        else { topY = 0.302f * sh; botY = 0.711f * sh; cx = 0.531f * sw; }
+        float modelH = botY - topY;
+        float eyeY = topY + modelH * com.live2d.demo.chat.HeadLayout.HEAD_CENTER_K;
+        int bubbleBottom = (bubble != null && bubble.getVisibility() == View.VISIBLE && bubble.getHeight() > 0) ? bubble.getBottom() : dp(48);
+        int sideMargin = dp(8);
+        int maxW = sw - sideMargin * 2;
+        thoughtView.setTailDown(true, cx - sideMargin);
+        // 최대 높이를 먼저 계산해 뷰에 알린 뒤(넘치는 오래된 줄이 빠진다) 실제 크기를 잰다
+        int tailH = dp(38);
+        com.live2d.demo.chat.HeadLayout.Phone probe = com.live2d.demo.chat.HeadLayout.phone(topY, eyeY, modelH, bubbleBottom, dp(8), tailH, dp(400));
+        thoughtView.setMaxBodyHeight(probe.maxBodyH);
+        thoughtView.measure(View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);
+        int bodyH = Math.max(thoughtView.bodyHeightPx(), 1);
+        com.live2d.demo.chat.HeadLayout.Phone p = com.live2d.demo.chat.HeadLayout.phone(topY, eyeY, modelH, bubbleBottom, dp(8), tailH, bodyH);
+        int w = thoughtView.getMeasuredWidth();
+        int left = Math.round(Math.min(Math.max(sideMargin, cx - w / 2f), sw - sideMargin - w));          // 풍선 가운데가 머리 가운데 위에 오게
+        thoughtView.setTailDown(true, cx - left);                                                          // 꼬리는 머리 바로 위
+        lp.gravity = Gravity.TOP | Gravity.START;
+        if (lp.topMargin != p.top || lp.leftMargin != left || lp.rightMargin != 0) {
+            lp.topMargin = p.top; lp.leftMargin = left; lp.rightMargin = 0;
+            thoughtView.setLayoutParams(lp);                                                              // 바꾼 뒤 레이아웃을 다시 요청해 확실히 반영한다
+        }
     }
 
     private void buildChatUi() {

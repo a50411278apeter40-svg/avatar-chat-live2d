@@ -194,8 +194,16 @@ public class ChatController {
         final ChatStore turnStore = store;                 // 이 응답이 속한 대화(응답 중에는 전환이 막혀 있지만, 끝까지 같은 저장소에 쓴다)
         final String turnId = convs.currentId();
         client = new GeminiClient(model);
-        final StreamParser parser = new StreamParser();
+        final List<String> toolNames = new ArrayList<>();
+        for (Tool tl : tools) toolNames.add(tl.name());
+        final StreamParser parser = new StreamParser(toolNames);            // 모델이 [think:] 없이 평문으로 쓴 도구 계획·호출 글을 걸러 내는 안전망에 쓴다
         final StringBuilder full = new StringBuilder();
+        // 서버 응답의 말 문장을 '도구를 부르는 응답인지' 알 때까지 잠깐 보류한다(도구를 부르며 한 말은 추론이라 생각 풍선으로). 상한 0.8초.
+        final SpeechHold hold = new SpeechHold(new SpeechHold.Sink() {
+            @Override public void say(StreamParser.Segment sg) { enqueueSay(sg); }
+            @Override public void think(String text) { thought("think", text); }
+            @Override public void carryActions(List<StreamParser.Action> actions) { parser.addPending(actions); }
+        });
 
         worker = new Thread(new Runnable() {
             @Override public void run() {
@@ -205,9 +213,16 @@ public class ChatController {
                     if (hasAtts) thought("note", "첨부한 파일을 AI 가 볼 수 있게 준비하고 있어요");
                     final List<GeminiClient.Message> hist = new ArrayList<>(turnStore.forModel());
                     client.runWithTools(systemPrompt, hist, tools, MAX_TOOL_ROUNDS, new GeminiClient.Listener() {
+                        @Override public void onTurnStart() { hold.startRound(); }
                         @Override public void onToken(String t) {
                             full.append(t);
-                            for (final StreamParser.Segment s : parser.feed(t)) enqueue(s);
+                            hold.firstChunk(System.currentTimeMillis());
+                            for (final StreamParser.Segment s : parser.feed(t)) hold.add(s);
+                            hold.tick(System.currentTimeMillis(), false);          // 상한을 넘겼는데 도구 호출 조짐이 없으면 말로 풀어 지연을 제한한다
+                        }
+                        @Override public void onTurnEnd(boolean hasCalls) {
+                            for (StreamParser.Segment sg : parser.flush()) hold.add(sg);      // 남은 글자도 문장으로 확정한 뒤 한꺼번에 판정한다
+                            hold.endRound(hasCalls);
                         }
                     }, new GeminiClient.ToolObserver() {
                         // 도구 사용은 말풍선이 아니라 생각 풍선(구름)에 한국어로 보여 준다
@@ -221,12 +236,14 @@ public class ChatController {
                             thought("note", message);
                             if (message.endsWith("여기서 마무리해요")) {
                                 // 한도에 닿으면 조용히 끝내지 않고 지금까지 알아낸 것을 말하게 한다
-                                for (final StreamParser.Segment s : new StreamParser().feedAll("여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요.")) enqueue(s);
+                                for (final StreamParser.Segment s : new StreamParser().feedAll("여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요.")) enqueueSay(s);    // 도구 호출이 아닌 마무리 멘트라 바로 말한다
                             }
                         }
                     });
-                    for (StreamParser.Segment s : parser.flush()) enqueue(s);
+                    for (StreamParser.Segment s : parser.flush()) hold.add(s);
+                    hold.endRound(false);                                          // 취소·오류 등으로 보류 중이던 문장이 남았다면 말로 내보낸다(말이 사라지지 않게)
                 } catch (Exception e) {
+                    hold.endRound(false);
                     err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 }
                 final String error = err;
@@ -266,6 +283,10 @@ public class ChatController {
 
     private void enqueue(final StreamParser.Segment s) {
         if (s.think) { thought("think", s.text); return; }              // [think:...] 는 말하지 않고 생각 풍선에만
+        enqueueSay(s);
+    }
+
+    private void enqueueSay(final StreamParser.Segment s) {
         main.post(new Runnable() { public void run() {
             if (cancelled) return;
             for (StreamParser.Action a : s.actions) avatar.run(a);          // 이 문장 시작 시점에 동작 실행

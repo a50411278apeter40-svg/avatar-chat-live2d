@@ -158,7 +158,7 @@ void LAppMinimumLive2DManager::OnUpdate() const
                 if (rowCount[gy] >= 2) { bot = height - 1 - gy; break; }
             if (top >= 0 && bot > top && (bot - top) > height / 30)      // 모델이 작게 그려져도(폭 기준 스케일) 측정한다: 화면 높이의 3% 넘으면
             {
-                int headEnd = top + (int)((bot - top) * 0.466f);       // 머리(턱까지) 구간의 가로 중심
+                int headEnd = top + (int)((bot - top) * 0.563f);       // 머리(턱까지) 구간의 가로 중심(폰 실측 턱 비율)
                 for (int ty = top; ty < headEnd && ty < height; ty += 2)
                 {
                     const unsigned char* row = &px[(size_t)(height - 1 - ty) * width * 4];

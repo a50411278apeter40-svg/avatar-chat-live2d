@@ -30,6 +30,7 @@ public class ThoughtCloudView extends View {
     }
 
     private final List<Line> lines = new ArrayList<>();
+    private final List<Line> shown = new ArrayList<>();                 // 지금 실제로 그린 줄(최대 높이 때문에 앞쪽 줄이 빠졌을 수 있다)
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint thinkPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
@@ -37,6 +38,9 @@ public class ThoughtCloudView extends View {
     private final float dp;
     private boolean tailRight = false;               // 꼬리가 오른쪽(아바타가 풍선 오른쪽에 있음)
     private float tailY = -1f;                       // 꼬리 첫 동그라미의 풍선 안 세로 위치(px). 음수면 풍선 아래(기본). 머리 높이에 맞출 때 설정한다.
+    private boolean tailDown = false;                // true 면 꼬리가 풍선 아래 중앙에서 아래(머리 쪽)로 내려온다(폰: 옆 공간이 없어 풍선을 머리 위에 둔다)
+    private float tailDownX = -1f;                   // 꼬리 가로 위치(풍선 몸통 안 px). 음수면 가운데
+    private int maxBodyPx = 0;                       // 0 이면 제한 없음. 넘으면 오래된 줄부터 빼서 맞춘다
     private boolean waiting = false;                 // 서버 응답을 기다리는 중이면 맨 아래에 '생각중...' 임시 줄(기록에 남지 않는다)
     private int dots = 3;                            // 점 개수 애니메이션(1~3)
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -155,6 +159,16 @@ public class ThoughtCloudView extends View {
         if (Math.abs(y - tailY) > 1f) { tailY = y; invalidate(); }
     }
 
+    /** 꼬리를 풍선 아래로 내린다(머리 위에 풍선을 둘 때). x 는 풍선 몸통 안 가로 위치(px), 음수면 가운데. */
+    public void setTailDown(boolean down, float x) {
+        if (tailDown != down || Math.abs(tailDownX - x) > 1f) { tailDown = down; tailDownX = x; requestLayout(); invalidate(); }
+    }
+
+    /** 몸통이 쓸 수 있는 최대 높이(px). 0 이면 제한 없음. 넘치면 오래된 줄부터 빼고 최근 줄만 보여 준다. */
+    public void setMaxBodyHeight(int px) {
+        if (px != maxBodyPx) { maxBodyPx = Math.max(0, px); requestLayout(); invalidate(); }
+    }
+
     /** 풍선 몸통 높이(px): 화면 위치를 정할 때 쓴다(머리 중심이 몸통의 위쪽 40% 에 오게). */
     public int bodyHeightPx() { return bodyH; }
 
@@ -162,25 +176,44 @@ public class ThoughtCloudView extends View {
         int maxW = MeasureSpec.getMode(wSpec) == MeasureSpec.UNSPECIFIED ? (int) (320 * dp) : MeasureSpec.getSize(wSpec);
         int textW = Math.max((int) (140 * dp), maxW - (int) (padX * 2 + tailW));
         layouts.clear();
-        int th = 0, tw = 0;
-        for (Line l : visibleLines()) {
+        shown.clear();
+        List<Line> all = visibleLines();
+        List<StaticLayout> built = new ArrayList<>();
+        for (Line l : all) {
             TextPaint p = l.kind.equals("think") ? thinkPaint : textPaint;
-            StaticLayout sl = StaticLayout.Builder.obtain(icon(l.kind) + " " + l.text, 0, (icon(l.kind) + " " + l.text).length(), p, textW)
-                    .setAlignment(Layout.Alignment.ALIGN_NORMAL).build();
-            layouts.add(sl);
+            built.add(StaticLayout.Builder.obtain(icon(l.kind) + " " + l.text, 0, (icon(l.kind) + " " + l.text).length(), p, textW)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL).build());
+        }
+        // 최대 높이를 넘으면 오래된(앞쪽) 줄부터 뺀다. 가장 최근 줄은 하나라도 남긴다(그 줄이 넘치면 어쩔 수 없이 넘친다)
+        int first = 0;
+        if (maxBodyPx > 0) {
+            int budget = maxBodyPx - (int) (padY * 2);
+            int sum = 0;
+            first = built.size();
+            for (int i = built.size() - 1; i >= 0; i--) {
+                int hgt = built.get(i).getHeight() + (int) (3 * dp);
+                if (sum + hgt > budget && first < built.size()) break;
+                sum += hgt; first = i;
+            }
+        }
+        int th = 0, tw = 0;
+        for (int i = first; i < built.size(); i++) {
+            StaticLayout sl = built.get(i);
+            layouts.add(sl); shown.add(all.get(i));
             th += sl.getHeight() + (int) (3 * dp);
-            for (int i = 0; i < sl.getLineCount(); i++) tw = Math.max(tw, (int) Math.ceil(sl.getLineWidth(i)));
+            for (int k = 0; k < sl.getLineCount(); k++) tw = Math.max(tw, (int) Math.ceil(sl.getLineWidth(k)));
         }
         tw = Math.max(tw, (int) (120 * dp));
         bodyW = tw + (int) (padX * 2);
         bodyH = th + (int) (padY * 2);
-        setMeasuredDimension(bodyW + (int) tailW, bodyH + (int) tailH);
+        if (tailDown) setMeasuredDimension(bodyW, bodyH + (int) tailH);               // 꼬리가 아래로: 옆 공간(tailW)은 필요 없다
+        else setMeasuredDimension(bodyW + (int) tailW, bodyH + (int) tailH);
     }
 
     @Override protected void onDraw(Canvas c) {
-        List<Line> vis = visibleLines();
+        List<Line> vis = shown;
         if (vis.isEmpty() || layouts.size() != vis.size()) return;
-        float bx = tailRight ? 0 : tailW;                       // 꼬리가 왼쪽이면 구름을 오른쪽으로 민다
+        float bx = tailDown ? 0 : (tailRight ? 0 : tailW);       // 꼬리가 왼쪽이면 구름을 오른쪽으로 민다(아래 꼬리는 밀지 않는다)
         // 구름: 테두리색으로 크게 → 채움색으로 살짝 작게
         List<CloudShape.Oval> ell = CloudShape.ellipses(bodyW, bodyH, 7);
         RectF r = new RectF();
@@ -198,6 +231,19 @@ public class ThoughtCloudView extends View {
             layouts.get(i).draw(c);
             c.restore();
             y += layouts.get(i).getHeight() + 3 * dp;
+        }
+        if (tailDown) {                                          // 꼬리: 풍선 아래 중앙에서 아래(머리 쪽)로 점점 작아지는 동그라미 3개
+            float cx = tailDownX >= 0 ? Math.min(Math.max(tailDownX, 20 * dp), bodyW - 20 * dp) : bodyW / 2f;
+            float[][] sd = {{9f, 0.00f}, {6.5f, 0.45f}, {4f, 0.85f}};            // {반지름 dp, 꼬리 높이에서의 위치 비율}
+            Paint ring2 = new Paint(Paint.ANTI_ALIAS_FLAG);
+            for (int k = 0; k < sd.length; k++) {
+                float rr = sd[k][0] * dp;
+                float cy = bodyH - 2 * dp + tailH * sd[k][1] + rr;
+                float ox = (k - 1) * 4 * dp;                                       // 살짝 비스듬히 내려오게
+                ring2.setStyle(Paint.Style.FILL); ring2.setColor(0xFFF3F0FF); c.drawCircle(cx + ox, cy, rr, ring2);
+                ring2.setStyle(Paint.Style.STROKE); ring2.setStrokeWidth(2f * dp); ring2.setColor(0xFFB9AEE6); c.drawCircle(cx + ox, cy, rr, ring2);
+            }
+            return;
         }
         // 꼬리: 점점 작아지는 동그라미 3개. 머리 높이(tailY)를 향해 풍선 옆면에서 아바타 쪽으로 이어진다(만화의 생각 풍선).
         float ty = tailY >= 0 ? tailY : bodyH - 6 * dp;

@@ -23,6 +23,10 @@ import java.util.List;
 public class GeminiClient {
     public interface Listener {
         void onToken(String text);          // 응답 조각이 올 때마다 (백그라운드 스레드)
+        /** 서버로 새 요청을 보내기 직전(라운드마다). */
+        void onTurnStart();
+        /** 서버 응답 하나가 끝났다. hasCalls 이면 이 응답은 도구를 부르는 응답이다(그 본문은 사용자에게 할 말이 아니라 추론). */
+        void onTurnEnd(boolean hasCalls);
     }
 
     public static class Message {
@@ -378,10 +382,14 @@ public class GeminiClient {
                     if (waitOn[0] && wobs != null) { wobs.onWait(false); waitOn[0] = false; }
                     if (inner != null) inner.onToken(t);
                 }
+                @Override public void onTurnStart() { }
+                @Override public void onTurnEnd(boolean hasCalls) { }
             };
+            if (inner != null) inner.onTurnStart();
             Turn turn;
             try { turn = streamTurn(systemPrompt, history, tools, wrapped); }
             finally { if (waitOn[0] && obs != null) { obs.onWait(false); waitOn[0] = false; } }
+            if (inner != null) inner.onTurnEnd(!turn.calls.isEmpty());        // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보낸다
             all.append(turn.text);
             if (turn.calls.isEmpty()) return all.toString();
             // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가

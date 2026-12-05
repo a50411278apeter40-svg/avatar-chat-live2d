@@ -23,6 +23,28 @@ THINK_OPEN = "[think:"
 MAX_THINK = 1200      # 생각 하나의 최대 길이(넘으면 거기서 잘라 낸다)
 
 
+# ---- 안전망: 모델이 [think:] 태그 없이 추론·도구 호출을 평문으로 써 버릴 때 말풍선·TTS 로 새지 않게 한다.
+#  A) 도구 호출 문법   : 알려진도구이름(  → 예) datetime_info(action="now")
+#  B) 계획 어투 + 도구 : 알려진 도구 이름이 들어 있고 '해야겠/사용해서/호출/써서/써야' 같은 계획 어투가 함께 있다.
+#  사용자 질문을 되짚는 문장("시간을 묻는 질문이네요")만으로는 정상 대화와 구별이 안 돼 판정하지 않는다(오탐 방지).
+PLAN_WORDS = ("해야겠", "사용해서", "사용해야", "사용할게", "사용하겠", "호출", "써서", "써야", "써볼게", "써 볼게", "이용해서", "이용해야", "실행해야", "실행해서", "확인해야겠", "찾아봐야", "찾아봐야겠")
+
+
+def looks_like_reasoning(text: str, tool_names) -> bool:
+    """말이 아니라 추론·도구 계획·도구 호출 글이면 True. tool_names: 이 앱에 등록된 도구 이름들."""
+    if not text or not tool_names:
+        return False
+    names = [n for n in tool_names if n]
+    for n in names:
+        # A) 이름( 뒤에 인자 — 단어 경계를 지킨다(다른 단어의 일부는 제외)
+        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(n) + r"\s*\(", text):
+            return True
+    mentioned = [n for n in names if re.search(r"(?<![A-Za-z0-9_])" + re.escape(n) + r"(?![A-Za-z0-9_])", text)]
+    if mentioned and any(w in text for w in PLAN_WORDS):
+        return True
+    return False
+
+
 @dataclass
 class Segment:
     text: str                                   # TTS/말풍선에 쓸 깨끗한 문장 (kind="think" 면 생각 풍선에 쓸 글)
@@ -31,7 +53,8 @@ class Segment:
 
 
 class StreamParser:
-    def __init__(self):
+    def __init__(self, tool_names=()):
+        self.tool_names = tuple(tool_names)   # 이 앱에 등록된 도구 이름들(평문 추론 안전망에 쓴다)
         self._buf = ""                # 아직 문장으로 확정되지 않은 텍스트(태그 제거 후)
         self._raw_tail = ""           # 태그가 잘렸을 가능성이 있는 꼬리
         self._pending: List[dict] = []  # 다음 문장에 붙일 동작
@@ -146,6 +169,8 @@ class StreamParser:
         text = re.sub(r"\s+", " ", text).strip()
         if not text:
             return None
+        if looks_like_reasoning(text, self.tool_names):        # 모델이 [think:] 를 안 쓰고 평문으로 추론했다: 말하지 않고 생각 풍선으로 보낸다
+            return Segment(text=text, kind="think")             # 이 문장에 붙을 동작은 다음 말 문장을 위해 남겨 둔다
         seg = Segment(text=text, actions=self._pending)
         self._pending = []
         return seg
