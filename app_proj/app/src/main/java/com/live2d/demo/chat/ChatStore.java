@@ -132,6 +132,8 @@ public class ChatStore {
         for (GeminiClient.Message m : messages) if (m.role.equals("user") && !m.atts.isEmpty()) withAtts++;
         int seen = 0;
         for (GeminiClient.Message m : messages) {
+            // 옛 대화에 저장된 '[click_element(...)]' 같은 도구 흉내 글은 모델에게 그대로 보이면 또 따라 쓴다: 모델에게는 정상 문구로 바꿔 보인다(저장 파일은 그대로)
+            if (m.role.equals("model") && m.rawParts == null && StreamParser.isOnlyFakeToolCalls(m.text)) { out.add(new GeminiClient.Message("model", "(도구를 사용했어요)")); continue; }
             if (m.atts.isEmpty() || !m.role.equals("user")) { out.add(m); continue; }
             seen++;
             if (withAtts - seen < KEEP_ATT_TURNS) {

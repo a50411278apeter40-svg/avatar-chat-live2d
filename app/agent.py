@@ -422,8 +422,15 @@ class AvatarAgent:
                 hit_limit = False
                 break
             scratch.clear()                                # 정상 응답이 나왔으니 임시 교정 메시지는 버린다
+            n_spoken_before = len(spoken_all)
             release(bool(calls))
-            self.chat.add(AIMessage(content=final.content, tool_calls=calls))
+            if calls:
+                # 도구를 부르는 응답의 본문은 추론이다. 저장하면 모델이 다음 질문에서 그 형식(글로 쓴 도구 호출 등)을 또 따라 쓰므로 호출만 남긴다.
+                self.chat.add(AIMessage(content="", tool_calls=calls))
+            else:
+                said_now = " ".join(spoken_all[n_spoken_before:]).strip()
+                # 최종 응답은 '실제로 말한 문장'만 저장한다. 말이 하나도 없으면(도구 흉내만 있었던 경우 등) 표식만 남겨 대화 순서를 지킨다.
+                self.chat.add(AIMessage(content=said_now if said_now else ("(도구를 사용했어요)" if tool_used[0] else (final.content or "")), tool_calls=[]))
             if not calls:
                 hit_limit = False
                 break

@@ -150,6 +150,15 @@ def sanitize(messages: List[BaseMessage]) -> List[BaseMessage]:
 
 
 # ------------------------------------------------------------------ 본체
+def _clean_fake_call(m: BaseMessage) -> BaseMessage:
+    """옛 대화에 저장된 '[click_element(...)]' 같은 도구 흉내 AI 메시지는 모델에게 그대로 보이면 또 따라 쓴다: 모델에게는 정상 문구로 바꿔 보인다(저장 파일은 그대로)."""
+    if isinstance(m, AIMessage) and isinstance(m.content, str) and not getattr(m, "tool_calls", None):
+        from stream_parser import is_only_fake_tool_calls
+        if is_only_fake_tool_calls(m.content):
+            return AIMessage(content="(도구를 사용했어요)")
+    return m
+
+
 class ChatHistory:
     def __init__(self, folder: Path, summarizer: Optional[Callable[[str, str], str]] = None):
         """summarizer(이전요약, 새로 요약할 대화 텍스트) -> 새 요약문"""
@@ -250,7 +259,7 @@ class ChatHistory:
     # ---- 모델 입력
     def for_model(self) -> List[BaseMessage]:
         with self.lock:
-            msgs = list(self.messages)
+            msgs = [_clean_fake_call(m) for m in self.messages]
             if self.summary:
                 head = [HumanMessage(content=SUMMARY_PREFIX + self.summary),
                         AIMessage(content="네, 이전 대화 내용을 기억하고 있어요.")]

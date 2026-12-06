@@ -21,3 +21,14 @@ print("  대화 기록에 교정 메시지가 사용자 말로 남음:", any("�
 said2, thought2, ag2 = run("계속 흉내만 내는 모델(ALWAYS_FAKE): 무한 재시도 없이 끝나야 함", "FAKE_MODE ALWAYS_FAKE 1+1 계산해")
 t0 = time.time()
 print("\n문제:", bad or "없음")
+said3, th3, ag3 = run("대괄호형 흉내", "FAKE_MODE BRACKET 1+1 계산해 아무 말도 하지 마")
+print("대괄호형 흉내 말:", said3)
+if not any(k == "act" for k, _ in th3): print("실패: 대괄호형 흉내가 교정돼 실제 호출로 이어지지 않음")
+elif any("calculator(" in t for t in said3): print("실패: 흉내 글이 말로 샘")
+else: print("대괄호형 흉내: 교정 후 실제 호출 성공")
+
+# 저장된 대화 기록 검사: 흉내 글·추론이 저장되지 않고, 최종 말만 남는다
+saved = [(type(m).__name__, getattr(m, "content", ""), bool(getattr(m, "tool_calls", None))) for m in ag.chat.messages]
+print("저장 기록:", [(t, (str(c)[:30]), tc) for t, c, tc in saved])
+leak = [c for t, c, tc in saved if t == "AIMessage" and isinstance(c, str) and ("calculator(" in c or "(행동)" in c)]
+print("저장된 흉내 글:", leak or "없음")

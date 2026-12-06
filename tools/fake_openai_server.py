@@ -73,7 +73,8 @@ class H(BaseHTTPRequestHandler):
                 w.write(sse(chunk({"content": "알겠어요. 실제로 계산 도구를 부를게요."})))
                 w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_f1", "type": "function", "function": {"name": "calculator", "arguments": '{"expression": "1+1"}'}}]})))
                 w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
-            w.write(sse(chunk({"content": "(행동) calculator(1+1)"}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            fake_text = "[calculator(expression=\"1+1\")]" if "BRACKET" in json.dumps(last_user, ensure_ascii=False) else "(행동) calculator(1+1)"
+            w.write(sse(chunk({"content": fake_text}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
         if "CHAIN_MODE" in json.dumps(last_user, ensure_ascii=False) and body.get("tools"):
             # 연쇄: 마지막 사용자 질문 뒤에 쌓인 도구 결과 수 n 에 따라 추론+도구를 이어 간다(0:날짜, 1:계산 두 개 동시, 2:날씨 한 개, 3: 최종 답)
             n = sum(1 for m in msgs[idx + 1:] if m.get("role") == "tool") if 'idx' in dir() else 0

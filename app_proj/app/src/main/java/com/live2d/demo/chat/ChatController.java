@@ -198,9 +198,11 @@ public class ChatController {
         for (Tool tl : tools) toolNames.add(tl.name());
         final StreamParser parser = new StreamParser(toolNames);            // 모델이 [think:] 없이 평문으로 쓴 도구 계획·호출 글을 걸러 내는 안전망에 쓴다
         final StringBuilder full = new StringBuilder();
+        final StringBuilder spoken = new StringBuilder();                    // 실제로 말(TTS·말풍선)로 나간 문장만 모은다: 저장할 AI 응답은 이것이다(도구 흉내·추론 글은 저장하면 모델이 다음에 또 따라 한다)
+        final boolean[] usedTools = {false};
         // 서버 응답의 말 문장을 '도구를 부르는 응답인지' 알 때까지 잠깐 보류한다(도구를 부르며 한 말은 추론이라 생각 풍선으로). 상한 0.8초.
         final SpeechHold hold = new SpeechHold(new SpeechHold.Sink() {
-            @Override public void say(StreamParser.Segment sg) { enqueueSay(sg); }
+            @Override public void say(StreamParser.Segment sg) { if (!sg.text.isEmpty()) { if (spoken.length() > 0) spoken.append(' '); spoken.append(sg.text); } enqueueSay(sg); }
             @Override public void think(String text) { thought("think", text); }
             @Override public void carryActions(List<StreamParser.Action> actions) { parser.addPending(actions); }
         });
@@ -228,7 +230,7 @@ public class ChatController {
                         }
                     }, new GeminiClient.ToolObserver() {
                         // 도구 사용은 말풍선이 아니라 생각 풍선(구름)에 한국어로 보여 준다
-                        @Override public void onToolStart(final String name, final JSONObject args) { thought("act", ReactText.describeCall(name, args)); }
+                        @Override public void onToolStart(final String name, final JSONObject args) { usedTools[0] = true; thought("act", ReactText.describeCall(name, args)); }
                         @Override public void onToolEnd(String name, String result) {
                             String sum = ReactText.summarizeResult(name, result);
                             thought(sum.startsWith("⚠") ? "warn" : "observe", sum.startsWith("⚠ ") ? sum.substring(2) : sum);
@@ -250,7 +252,10 @@ public class ChatController {
                     err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 }
                 final String error = err;
-                final String reply = StreamParser.stripTags(full.toString());
+                // 저장할 응답은 '실제로 말한 문장'만이다. 서버가 보낸 전체 글(full)에는 도구를 부르며 쓴 추론과 '[click_element(...)]' 같은 도구 흉내가 섞여 있어
+                // 그대로 저장하면 모델이 다음 질문에서 그 형식을 또 따라 쓴다. 말이 하나도 없이 도구만 쓴 턴은 표식만 남겨 대화 순서(사용자-AI)를 지킨다.
+                String said = spoken.toString().trim();
+                final String reply = !said.isEmpty() ? said : (usedTools[0] ? "(도구를 사용했어요)" : StreamParser.stripTags(full.toString()));
                 main.post(new Runnable() { public void run() { finishTurn(error, reply, turnStore, turnId); } });
             }
         }, "gemini-stream");

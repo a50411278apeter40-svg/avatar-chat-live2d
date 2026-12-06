@@ -94,6 +94,101 @@ public class StreamParser {
     /** 생각으로 돌린 문장에 붙었던 표정·동작을 다음 말 문장에 붙이도록 되돌려 놓는다. */
     public void addPending(List<Action> actions) { pending.addAll(actions); }
 
+    // ---- '[이름(인자)]' 처럼 도구 호출을 대괄호로 감싸 글로 쓴 것(파이썬 stream_parser._bracket_call_head 등과 같은 동작)
+    //  지우지 않고 통째로 남겨 '도구 흉내' 문장으로 판정한다. 안의 '[ ]' 쌍과 따옴표 속 글자는 짝 세기에서 건너뛴다.
+    static final int MAX_TOOLCALL_BRACKET = 600;
+
+    private static boolean isBlank(char ch) { return ch == ' ' || ch == '\t'; }
+
+    /** text[i] 가 '[' 이고 바로 뒤가 '알려진도구이름(' 인가. */
+    boolean bracketCallHead(String text, int i) {
+        if (toolNames.isEmpty()) return false;
+        int j = i + 1;
+        while (j < text.length() && isBlank(text.charAt(j))) j++;
+        for (String n : toolNames) {
+            if (n == null || n.isEmpty() || !text.startsWith(n, j)) continue;
+            int k = j + n.length();
+            while (k < text.length() && isBlank(text.charAt(k))) k++;
+            if (k < text.length() && text.charAt(k) == '(') return true;
+        }
+        return false;
+    }
+
+    /** 아직 다 안 온 '[cl' 같은 꼬리가 도구 호출 머리일 가능성이 있는가(스트리밍 중 잘려 들어온 경우). */
+    boolean bracketCallMaybeHead(String text, int i) {
+        if (toolNames.isEmpty()) return false;
+        int a = i + 1;
+        while (a < text.length() && isBlank(text.charAt(a))) a++;
+        String frag = text.substring(a);
+        if (frag.indexOf('(') >= 0 || frag.indexOf('[') >= 0 || frag.indexOf(']') >= 0) return false;       // 이미 '(' 가 왔거나 새 '[' 가 시작됐으면 '아직 머리가 오는 중' 이 아니다(조각 크기에 따라 결과가 달라지지 않게)
+        for (String n : toolNames) if (n != null && !n.isEmpty() && n.startsWith(frag)) return true;
+        return false;
+    }
+
+    /** '[도구이름' 까지만 쓰고 '(' 없이 다음 '[' 가 시작된 깨진 형태인가. */
+    boolean brokenBracketHead(String text, int i) {
+        if (toolNames.isEmpty()) return false;
+        int j = text.indexOf('[', i + 1);
+        if (j == -1) return false;
+        int a = i + 1, b = j;
+        while (a < b && isBlank(text.charAt(a))) a++;
+        while (b > a && isBlank(text.charAt(b - 1))) b--;
+        String frag = text.substring(a, b);
+        if (frag.isEmpty() || frag.indexOf('(') >= 0 || frag.indexOf(']') >= 0) return false;
+        for (String n : toolNames) if (n != null && !n.isEmpty() && n.startsWith(frag)) return true;
+        return false;
+    }
+
+    /** text[i]=='[' 에 짝이 맞는 ']' 의 위치(없으면 -1). */
+    static int matchCloseBracket(String text, int i) {
+        int depth = 0; char quote = 0;
+        for (int j = i; j < text.length(); j++) {
+            char ch = text.charAt(j);
+            if (quote != 0) {
+                if (ch == '\\') { j++; continue; }
+                if (ch == quote) quote = 0;
+            } else if (ch == '"' || ch == '\'') quote = ch;
+            else if (ch == '[') depth++;
+            else if (ch == ']') { depth--; if (depth == 0) return j; }
+        }
+        return -1;
+    }
+
+    // '(행동) calculator(1+1)' / '[click_element(selector="x")]' / 'calculator(expression="1+1")' 처럼, 한 줄 전체가 도구 호출 모양 글인가.
+    // 저장된 옛 대화에서 모델이 또 따라 쓰지 않도록 걸러 낼 때 쓴다(도구 이름 목록 없이 모양만 본다). 줄 전체가 그 모양일 때만 참이라 '함수 f(x) 를 보세요' 같은 정상 글은 건드리지 않는다.
+    private static final Pattern FAKE_CALL_HEAD_RE = Pattern.compile(
+            "^\\s*(?:\\(\\s*(?:행동|관찰|생각|action|observation|thought|act|observe)\\s*\\)|\\[\\s*(?:action|act)\\s*\\])?\\s*\\[?\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\(",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+    /** 한 줄 전체가 도구 호출 모양인가: 머리('[라벨] [이름(')가 있고, 괄호 짝이 맞게 닫힌 뒤 ']' 와 공백 말고 아무 글도 없다. 따옴표 속 괄호는 건너뛴다. */
+    static boolean isFakeCallLine(String line) {
+        Matcher m = FAKE_CALL_HEAD_RE.matcher(line);
+        if (!m.find()) return false;
+        int depth = 1; char quote = 0; int j = m.end();
+        for (; j < line.length() && depth > 0; j++) {
+            char ch = line.charAt(j);
+            if (quote != 0) { if (ch == '\\') { j++; continue; } if (ch == quote) quote = 0; }
+            else if (ch == '"' || ch == '\'') quote = ch;
+            else if (ch == '(') depth++;
+            else if (ch == ')') depth--;
+        }
+        if (depth != 0) return false;
+        String rest = line.substring(j).trim();
+        return rest.isEmpty() || rest.equals("]");
+    }
+
+    /** text 의 모든 비어 있지 않은 줄이 도구 호출 모양 글이면 true (정상 글이 하나라도 섞이면 false). 저장된 옛 대화에서 모델이 또 따라 쓰지 않게 걸러 낼 때 쓴다. */
+    public static boolean isOnlyFakeToolCalls(String text) {
+        if (text == null) return false;
+        boolean any = false;
+        for (String line : text.split("\\n")) {
+            if (line.trim().isEmpty()) continue;
+            if (!isFakeCallLine(line)) return false;
+            any = true;
+        }
+        return any;
+    }
+
     private java.util.Collection<String> toolNames = new ArrayList<>();
     public StreamParser() { }
     public StreamParser(java.util.Collection<String> toolNames) { this.toolNames = toolNames == null ? new ArrayList<String>() : new ArrayList<>(toolNames); }
@@ -152,6 +247,24 @@ public class StreamParser {
             if (c == '[' && text.length() - i < THINK_OPEN.length() && THINK_OPEN.startsWith(text.substring(i))) {
                 rawTail = text.substring(i);                            // "[thi" 처럼 태그 이름이 잘려 들어옴
                 break;
+            }
+            if (c == '[' && bracketCallMaybeHead(text, i)) {
+                rawTail = text.substring(i); break;                                  // '[click_el' 처럼 도구 호출 머리가 아직 오는 중: 다음 조각을 기다린다(조각 경계에 상관없이 같은 결과가 되게)
+            }
+            if (c == '[' && brokenBracketHead(text, i)) {
+                i = text.indexOf('[', i + 1);                                          // '[click_element[...' 처럼 머리를 쓰다 말고 새 '[' 가 시작됐다: 깨진 대괄호이니 그 조각은 말로 흘리지 않고 버린다
+                continue;
+            }
+            if (c == '[' && bracketCallHead(text, i)) {
+                // '[click_element(selector="a[href]")]' 처럼 도구 호출을 대괄호로 감싸 글로 쓴 것: 지우지 말고 통째로 남겨 '도구 흉내' 문장으로 판정한다
+                int end = matchCloseBracket(text, i);
+                if (end == -1) {
+                    if (text.length() - i <= MAX_TOOLCALL_BRACKET) { rawTail = text.substring(i); break; }     // 아직 닫는 ']' 가 안 왔다: 다음 조각을 기다린다
+                    out.append(c); i++; continue;                                                                // 너무 길면 포기하고 글자로 흘린다
+                }
+                out.append(text.substring(i + 1, end).trim());
+                i = end + 1;
+                continue;
             }
             if (c == '[') {
                 int end = text.indexOf(']', i);

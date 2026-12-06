@@ -47,6 +47,74 @@ PLACEHOLDER_RE = re.compile(r"\[\s*(?:" + "|".join(sorted(PLACEHOLDER_WORDS, key
 PLACEHOLDER_MARK = "\u2063"        # 보이지 않는 구분자(INVISIBLE SEPARATOR): 자리표시자가 있던 자리를 문장 안에 표시한다
 
 
+MAX_TOOLCALL_BRACKET = 600     # '[이름(인자)]' 형태 도구 흉내는 이 길이까지 닫는 ']' 를 기다린다
+
+
+def _bracket_call_head(text: str, i: int, tool_names) -> bool:
+    """text[i] 가 '[' 이고 바로 뒤가 '알려진도구이름(' 이면 True (예: [click_element(selector="a")])."""
+    if not tool_names:
+        return False
+    j = i + 1
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    for n in tool_names:
+        if n and text.startswith(n, j):
+            k = j + len(n)
+            while k < len(text) and text[k] in " \t":
+                k += 1
+            if k < len(text) and text[k] == "(":
+                return True
+    return False
+
+
+def _bracket_call_maybe_head(text: str, i: int, tool_names) -> bool:
+    """아직 다 안 온 '[cl' 같은 꼬리가 도구 호출 머리일 가능성이 있는가(스트리밍 중 잘려 들어온 경우)."""
+    if not tool_names:
+        return False
+    frag = text[i + 1:].lstrip(" \t")
+    if "(" in frag or "[" in frag or "]" in frag:      # 이미 '(' 가 왔거나 새 '[' 가 시작됐으면 '아직 머리가 오는 중' 이 아니다(조각 크기에 따라 결과가 달라지지 않게)
+        return False
+    return any(n and n.startswith(frag) for n in tool_names)
+
+
+def _broken_bracket_head(text: str, i: int, tool_names) -> bool:
+    """'[도구이름' 까지만 쓰고 '(' 없이 다음 '[' 가 시작된 깨진 형태인가."""
+    if not tool_names:
+        return False
+    j = text.find("[", i + 1)
+    if j == -1:
+        return False
+    frag = text[i + 1:j].strip(" \t")
+    if "(" in frag or "]" in frag:
+        return False
+    return any(n and n.startswith(frag) and len(frag) > 0 for n in tool_names)
+
+
+def _match_close_bracket(text: str, i: int) -> int:
+    """text[i]=='[' 에 짝이 맞는 ']' 의 위치(없으면 -1). 안의 '[ ]' 쌍과 따옴표 속 글자는 건너뛴다."""
+    depth = 0
+    quote = ""
+    j = i
+    while j < len(text):
+        ch = text[j]
+        if quote:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
+
+
 def has_placeholder(text: str) -> bool:
     """문장에 자리표시자 표식이 있는가(파서가 '[time]' 을 지우면서 남긴 것)."""
     return PLACEHOLDER_MARK in (text or "")
@@ -144,6 +212,25 @@ class StreamParser:
             if c == "[" and THINK_OPEN.startswith(text[i:]) and len(text) - i < len(THINK_OPEN):
                 self._raw_tail = text[i:]                              # "[thi" 처럼 태그 이름이 잘려 들어옴
                 break
+            if c == "[" and _bracket_call_maybe_head(text, i, self.tool_names):
+                self._raw_tail = text[i:]                       # '[click_el' 처럼 도구 호출 머리가 아직 오는 중: 다음 조각을 기다린다(조각 경계에 상관없이 같은 결과가 되게)
+                break
+            if c == "[" and _broken_bracket_head(text, i, self.tool_names):
+                # '[click_element[...' 처럼 머리를 쓰다 말고 새 '[' 가 시작됐다: 깨진 대괄호이니 그 조각은 말로 흘리지 않고 버린다
+                j = text.find("[", i + 1)
+                i = j
+                continue
+            if c == "[" and _bracket_call_head(text, i, self.tool_names):
+                # '[click_element(selector="a[href]")]' 처럼 도구 호출을 대괄호로 감싸 글로 쓴 것: 지우지 말고 통째로 남겨 '도구 흉내' 문장으로 판정한다
+                end = _match_close_bracket(text, i)
+                if end == -1:
+                    if len(text) - i <= MAX_TOOLCALL_BRACKET:
+                        self._raw_tail = text[i:]               # 아직 닫는 ']' 가 안 왔다: 다음 조각을 기다린다
+                        break
+                    out.append(c); i += 1; continue             # 너무 길면 포기하고 글자로 흘린다
+                out.append(text[i + 1:end].strip())
+                i = end + 1
+                continue
             if c == "[":
                 end = text.find("]", i)
                 if end == -1:
@@ -253,3 +340,50 @@ def required_tool_for(question: str, tool_names) -> str | None:
     if "calculator" in names and _MATH_RE.search(q):
         return "calculator"
     return None
+
+
+# ---- 저장된 옛 대화 정리: 한 줄 전체가 도구 호출 모양 글('[click_element(selector="x")]', '(행동) calculator(1+1)')인가.
+# 모델에게 그대로 보이면 또 따라 쓰므로, 모델에게 보낼 때만 정상 문구로 바꿔 보인다. 줄 전체가 그 모양일 때만 참이라 '함수 f(x) 를 보세요' 같은 정상 글은 건드리지 않는다.
+_FAKE_CALL_HEAD_RE = re.compile(
+    r"^\s*(?:\(\s*(?:행동|관찰|생각|action|observation|thought|act|observe)\s*\)|\[\s*(?:action|act)\s*\])?\s*\[?\s*[A-Za-z_][A-Za-z0-9_]*\s*\(",
+    re.IGNORECASE)
+
+
+def is_fake_call_line(line: str) -> bool:
+    m = _FAKE_CALL_HEAD_RE.match(line)
+    if not m:
+        return False
+    depth, quote, j = 1, "", m.end()
+    while j < len(line) and depth > 0:
+        ch = line[j]
+        if quote:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        j += 1
+    if depth != 0:
+        return False
+    rest = line[j:].strip()
+    return rest == "" or rest == "]"
+
+
+def is_only_fake_tool_calls(text: str) -> bool:
+    """text 의 비어 있지 않은 모든 줄이 도구 호출 모양 글이면 True (정상 글이 하나라도 섞이면 False)."""
+    if not text:
+        return False
+    any_line = False
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        if not is_fake_call_line(line):
+            return False
+        any_line = True
+    return any_line
