@@ -255,12 +255,12 @@ public class ChatController {
     }
 
     /** 생각 풍선에 한 줄 추가(메인 스레드에서 UI 갱신). */
-    /** 앱을 연 뒤 8초쯤 지나 백그라운드에서 파이썬이 정말 도는지 한 번 확인하고 결과를 진단 기록에 남긴다(에뮬레이터 시험에서 로그로 확인한다). 사용자 화면·시작 속도에는 영향이 없다. */
+    /** 앱을 연 뒤 2.5초쯤 지나 백그라운드에서 파이썬이 정말 도는지 한 번 확인하고 결과를 진단 기록에 남긴다(에뮬레이터 시험에서 로그로 확인한다). 사용자 화면·시작 속도에는 영향이 없다. */
     private void selfCheckPython(final com.live2d.demo.chat.tools.PythonTool t) {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    Thread.sleep(8000);
+                    Thread.sleep(2500);
                     long t0 = System.currentTimeMillis();
                     String a = t.run(new JSONObject().put("query", "print(6*7)"));
                     long t1 = System.currentTimeMillis();

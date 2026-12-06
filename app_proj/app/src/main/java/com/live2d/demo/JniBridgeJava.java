@@ -80,7 +80,7 @@ public class JniBridgeJava {
 
     /** 네이티브 쪽 진단 메시지를 모아 화면에 표시한다 (크래시 원인 파악용). */
     public static final java.util.List<String> DIAG = new java.util.concurrent.CopyOnWriteArrayList<String>();
-    public static void ReportDiag(String msg) { DIAG.add(msg); }
+    public static void ReportDiag(String msg) { DIAG.add(msg); android.util.Log.i("AvatarDIAG", msg); }          // 진단 기록은 logcat 에도 바로 남긴다(에뮬레이터 시험이 짧아도 읽을 수 있게)
 
     public static void MoveTaskToBack() {
         activityInstance.moveTaskToBack(true);
