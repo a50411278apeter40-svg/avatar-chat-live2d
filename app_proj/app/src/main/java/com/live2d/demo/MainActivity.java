@@ -190,10 +190,15 @@ public class MainActivity extends Activity {
         // 최대 높이를 먼저 계산해 뷰에 알린 뒤(넘치는 오래된 줄이 빠진다) 실제 크기를 잰다
         int tailH = dp(22);                                                                  // ThoughtCloudView 의 tailH 와 같아야 한다(다르면 꼬리가 얼굴을 덮거나 풍선이 어긋난다)
         com.live2d.demo.chat.HeadLayout.Phone probe = com.live2d.demo.chat.HeadLayout.phone(topY, eyeY, modelH, bubbleBottom, dp(8), tailH, dp(400));
-        thoughtView.setMaxBodyHeight(probe.maxBodyH);
+        // 머리 위 공간이 거의 없으면(작은 창·가로 모드) maxBodyH 가 0 이하가 되는데, 0 은 '제한 없음' 이라 공간이 가장 좁을 때 제한이 풀려 풍선이 얼굴을 덮었다.
+        // 그래서 최소 한 줄(약 56dp)은 남기고 제한은 항상 유지한다. 오래된 줄부터 빠지고 가장 최근 줄만 보인다.
+        thoughtView.setMaxBodyHeight(Math.max(probe.maxBodyH, dp(56)));
         thoughtView.measure(View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);
         int bodyH = Math.max(thoughtView.bodyHeightPx(), 1);
         com.live2d.demo.chat.HeadLayout.Phone p = com.live2d.demo.chat.HeadLayout.phone(topY, eyeY, modelH, bubbleBottom, dp(8), tailH, bodyH);
+        if (probe.maxBodyH < dp(56)) {                                                                      // 공간이 모자라면 풍선을 화면 위쪽(말풍선 아래)에 붙이고 머리 위로 내려오지 않게 한다
+            p = new com.live2d.demo.chat.HeadLayout.Phone(Math.max(bubbleBottom + dp(8), dp(8)), dp(56), Math.round(eyeY));
+        }
         int w = thoughtView.getMeasuredWidth();
         int left = Math.round(Math.min(Math.max(sideMargin, cx - w / 2f), sw - sideMargin - w));          // 풍선 가운데가 머리 가운데 위에 오게
         thoughtView.setTailDown(true, cx - left);                                                          // 꼬리는 머리 바로 위
@@ -249,28 +254,39 @@ public class MainActivity extends Activity {
         chipScroll.addView(chipRow);
         chipScroll.setVisibility(View.GONE);
         bottom.addView(chipScroll, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL); bar.setPadding(dp(10), dp(8), dp(10), dp(10));
-        bottom.addView(bar, new LinearLayout.LayoutParams(-1, -2));
-        Button attachBtn = new Button(this); attachBtn.setText("📎"); attachBtn.setAllCaps(false);
-        bar.addView(attachBtn, new LinearLayout.LayoutParams(dp(48), -2));
+        // 입력줄은 두 단: 위=입력창(넓게, 여러 줄), 아래=버튼들. 한 줄에 버튼 6개를 몰아 넣으면 입력창이 100px 남짓으로 쪼그라든다.
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setPadding(dp(10), dp(8), dp(10), dp(2));
+        bottom.addView(inputRow, new LinearLayout.LayoutParams(-1, -2));
         input = new EditText(this);
         input.setHint("말을 걸어 보세요"); input.setHintTextColor(0xFF999999); input.setTextColor(0xFFFFFFFF);
-        input.setSingleLine(true); input.setInputType(InputType.TYPE_CLASS_TEXT);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
-        GradientDrawable ib = new GradientDrawable(); ib.setColor(0x33FFFFFF); ib.setCornerRadius(dp(20));
-        input.setBackground(ib); input.setPadding(dp(16), dp(8), dp(16), dp(8));
-        bar.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
-        micBtn = new Button(this); micBtn.setText("🎤"); micBtn.setAllCaps(false);
-        bar.addView(micBtn, new LinearLayout.LayoutParams(dp(52), -2));
-        sendBtn = new Button(this); sendBtn.setText("보내기"); sendBtn.setAllCaps(false);
-        bar.addView(sendBtn, new LinearLayout.LayoutParams(-2, -2));
-        Button chatsBtn = new Button(this); chatsBtn.setText("💬"); chatsBtn.setAllCaps(false);
-        bar.addView(chatsBtn, new LinearLayout.LayoutParams(dp(48), -2));
-        Button menu = new Button(this); menu.setText("⋮"); menu.setAllCaps(false);
-        bar.addView(menu, new LinearLayout.LayoutParams(dp(44), -2));
+        input.setTextSize(16f);
+        input.setMinHeight(dp(48)); input.setMaxLines(4); input.setHorizontallyScrolling(false);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);          // 가로 모드에서 키보드가 화면 전체를 덮는 추출 화면을 막는다
+        GradientDrawable ib = new GradientDrawable(); ib.setColor(0x44FFFFFF); ib.setCornerRadius(dp(22));
+        input.setBackground(ib); input.setPadding(dp(18), dp(10), dp(18), dp(10));
+        inputRow.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL); bar.setPadding(dp(10), dp(2), dp(10), dp(10));
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        Button attachBtn = barButton("📎", 1f);
+        bar.addView(attachBtn, barLp(0, 1f));
+        micBtn = barButton("🎤", 1f);
+        bar.addView(micBtn, barLp(0, 1f));
+        Button chatsBtn = barButton("💬", 1f);
+        bar.addView(chatsBtn, barLp(0, 1f));
+        Button menu = barButton("⋮", 1f);
+        bar.addView(menu, barLp(0, 1f));
+        sendBtn = barButton("보내기", 1.6f);
+        bar.addView(sendBtn, barLp(0, 1.6f));
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         root.addView(bottom, barLp);
+        bottomBar = bottom;
+        installKeyboardInsets(root, bottom);
         attachBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pickFiles(); } });
         chatsBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openConversations(); } });
 
@@ -323,9 +339,80 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------------------------------------------------------- 반응형 입력줄·키보드
+    private LinearLayout bottomBar;
+    private int imeHeight = 0;
+
+    /** 입력줄 버튼: 최소 48dp 높이(터치 영역), 글자가 길어도 줄바꿈 없이 한 줄. weight 로 화면 폭에 맞춰 늘어난다. */
+    private Button barButton(String label, float weight) {
+        Button b = new Button(this);
+        b.setText(label); b.setAllCaps(false); b.setSingleLine(true);
+        b.setMinHeight(dp(48)); b.setMinimumHeight(dp(48)); b.setMinWidth(0); b.setMinimumWidth(0);
+        b.setPadding(dp(4), 0, dp(4), 0); b.setTextSize(15f);
+        return b;
+    }
+    private LinearLayout.LayoutParams barLp(int w, float weight) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, dp(48), weight);
+        lp.leftMargin = dp(3); lp.rightMargin = dp(3);
+        return lp;
+    }
+
+    /**
+     * 키보드가 올라오면 입력줄을 그 높이만큼 올린다. 이 앱은 시스템바를 숨기는 전체화면이라 adjustResize 만으로는 입력줄이 키보드에 가려진다.
+     * API 30+ 는 WindowInsets 의 ime 높이를, 그 아래 버전은 화면에 보이는 영역(getWindowVisibleDisplayFrame)이 줄어든 만큼을 쓴다.
+     */
+    private void installKeyboardInsets(final FrameLayout root, final View bottom) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                    int nav = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+                    applyKeyboardHeight(bottom, Math.min(Math.max(0, ime - nav), (int) (v.getHeight() * 0.7f)));
+                    return insets;
+                }
+            });
+            root.requestApplyInsets();
+        }
+        // 모든 버전에서 보조로 쓴다(일부 기기는 전체화면에서 ime 인셋을 0 으로 준다)
+        root.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override public void onGlobalLayout() {
+                // 이 앱은 작은 창(팝업·분할 화면)으로도 뜬다. 창이 화면의 일부면 '창 아래~화면 아래' 간격을 키보드로 오인하지 않도록,
+                // 보이는 영역(getWindowVisibleDisplayFrame)이 내 창의 아래 끝을 얼마나 침범하는지만 본다.
+                android.graphics.Rect vis = new android.graphics.Rect();
+                root.getWindowVisibleDisplayFrame(vis);
+                int[] loc = new int[2];
+                root.getLocationOnScreen(loc);
+                int windowBottom = loc[1] + root.getHeight();                 // 내 창의 아래 끝(화면 좌표)
+                int overlap = windowBottom - vis.bottom;                       // 키보드·시스템 UI 가 내 창 아래쪽을 덮은 높이
+                int h = overlap > root.getHeight() * 0.12f ? Math.min(overlap, (int) (root.getHeight() * 0.7f)) : 0;
+                applyKeyboardHeight(bottom, h);
+            }
+        });
+    }
+
+    private void applyKeyboardHeight(View bottom, int h) {
+        if (h == imeHeight) return;
+        imeHeight = h;
+        bottom.setTranslationY(-h);                           // 입력줄을 키보드 위로 올린다(레이아웃을 다시 짜지 않아 깜빡임이 없다)
+        placeThoughtAtHead();                                 // 풍선 위치도 다시 맞춘다
+    }
+
+    /** 입력줄이 차지하는 높이(첨부 칩 줄 포함): 아바타·풍선이 이 아래로 가려지지 않게 배치할 때 쓴다. */
+    private int bottomBarHeight() { return bottomBar == null ? 0 : bottomBar.getHeight(); }
+
     private void submit() {
         if (chat == null) return;
-        String t = input.getText().toString().trim();
+        sendNow(input.getText().toString().trim(), true);
+    }
+
+    /**
+     * 글·음성 어느 쪽이든 같은 경로로 보낸다: 보낼 첨부(pending)를 함께 보내고 비운다.
+     * (이전에는 음성 결과만 chat.ask(text) 로 첨부 없이 보내, 사진을 올려 두고 말로 물으면 사진이 안 갔다.)
+     */
+    private void sendNow(String t, boolean fromText) {
+        if (chat == null) return;
+        if (t == null) t = "";
+        t = t.trim();
         if (t.isEmpty() && pending.isEmpty()) return;
         if (t.equals("/새대화") || t.equals("/new")) { input.setText(""); if (chat.newConversation()) afterConversationChanged(); return; }
         if (t.equals("/대화") || t.equals("/chats")) { input.setText(""); openConversations(); return; }
@@ -336,6 +423,7 @@ public class MainActivity extends Activity {
         pending.clear();
         renderChips();
         clearThoughts();                                   // 새 질문: 지난 생각은 지우고 새로 시작
+        if (!fromText) showBubbleText(t.isEmpty() ? "(첨부만 보냈어요)" : t, true);
         chat.ask(t, atts);
     }
 
@@ -466,10 +554,12 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- 음성인식 버튼
+    private String voicePrefix = "";                     // 음성 인식을 시작할 때 입력창에 이미 있던 글
+
     private void setupVoice() {
         voice = new VoiceInput(this, new VoiceInput.Callback() {
-            public void onPartial(String text) { input.setText(text); input.setSelection(text.length()); }
-            public void onResult(String text) { input.setText(""); if (chat != null) { clearThoughts(); showBubbleText(text, true); chat.ask(text); } }
+            public void onPartial(String text) { String all = voicePrefix + text; input.setText(all); input.setSelection(all.length()); }
+            public void onResult(String text) { String all = (voicePrefix + (text == null ? "" : text)).trim(); voicePrefix = ""; input.setText(""); sendNow(all, false); }    // 입력창에 쓰던 글도 함께, 첨부가 있으면 그것도 함께 보낸다
             public void onError(String msg) { Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show(); }
             public void onStateChanged(boolean listening) { micBtn.setText(listening ? "⏺" : "🎤"); }
         });
@@ -483,6 +573,8 @@ public class MainActivity extends Activity {
             return;
         }
         if (chat != null) chat.stopSpeaking();           // AI 말소리가 마이크로 들어가지 않게 먼저 멈춘다
+        String typed = input.getText().toString().trim();
+        voicePrefix = typed.isEmpty() ? "" : typed + " ";                 // 입력창에 쓰던 글은 지우지 않고 음성 글 앞에 붙인다
         voice.start();
     }
 

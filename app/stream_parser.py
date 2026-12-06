@@ -230,3 +230,26 @@ THINK_RE = re.compile(r"\[think:(?:[^\[\]]|\[[^\[\]]*\])*\]?", re.S)
 
 def strip_tags(s: str) -> str:
     return re.sub(r"\s+", " ", TAG_RE.sub("", THINK_RE.sub("", s))).strip()
+
+
+# ---- 도구 없이 지어내는 답 막기: 질문이 '지금 시각·날짜·계산·날씨·기기 상태'처럼 도구로만 정확히 알 수 있는 유형인데 도구를 부르지 않고 답했다.
+# 키워드가 아주 분명한 유형만 다룬다(오탐을 피하려고). 반환: 그 질문에 꼭 필요한 도구 이름, 없으면 None.
+_REQUIRED_TOOL_RULES = [
+    # (도구, 질문에 이 중 하나가 있어야 함, 그리고)
+    ("datetime_info", re.compile(r"(몇\s*시|몇\s*일|무슨\s*요일|며칠|지금\s*시간|현재\s*시간|지금\s*시각|현재\s*시각|오늘\s*(?:날짜|며칠|무슨)|what\s*time|today'?s?\s*date|current\s*time)", re.IGNORECASE)),
+    ("weather", re.compile(r"(날씨|기온|몇\s*도야|비\s*(?:와|올|오나)|눈\s*(?:와|올|오나)|weather|temperature)", re.IGNORECASE)),
+    ("system_status", re.compile(r"(배터리|메모리\s*(?:얼마|상태|사용)|저장\s*공간|와이파이|wifi|네트워크\s*상태|battery)", re.IGNORECASE)),
+]
+_MATH_RE = re.compile(r"(\d+\s*[-+*/x×÷^%]\s*\d+|\d+\s*(?:더하기|빼기|곱하기|나누기|제곱)\s*\d+|계산해|계산\s*해|얼마야\??$|\d+\s*은\?|\d+\s*는\?|sqrt|루트)", re.IGNORECASE)
+
+
+def required_tool_for(question: str, tool_names) -> str | None:
+    """질문에 정확히 답하려면 꼭 써야 하는 도구 이름(이 앱에 있는 것만). 해당 없으면 None."""
+    q = question or ""
+    names = set(tool_names or ())
+    for tool, rx in _REQUIRED_TOOL_RULES:
+        if tool in names and rx.search(q):
+            return tool
+    if "calculator" in names and _MATH_RE.search(q):
+        return "calculator"
+    return None

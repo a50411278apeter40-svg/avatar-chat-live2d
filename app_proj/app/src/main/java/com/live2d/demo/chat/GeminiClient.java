@@ -95,8 +95,58 @@ public class GeminiClient {
                 arr.put(new JSONObject().put("type", "function").put("function", fn));
             }
             body.put("tools", arr);
+            // 시각·계산·날씨·기기 상태처럼 도구로만 정확히 알 수 있는 질문은 서버의 tool_choice 로 그 도구를 강제한다
+            // (서버가 'You MUST call the tool ...' 를 모델에게 덧붙인다). 도구 결과가 이미 왔으면 auto 로 둬 다음 단계는 모델이 고른다.
+            String forced = forcedToolFor(history, tools);
+            if (forced != null) body.put("tool_choice", new JSONObject().put("type", "function").put("function", new JSONObject().put("name", forced)));
         }
         return body.toString();
+    }
+
+    /** 마지막 사용자 질문에 꼭 필요한 도구. 그 질문 뒤에 이미 도구 결과가 있거나 해당 없으면 null. */
+    static String forcedToolFor(List<Message> history, List<Tool> tools) {
+        int lastUser = -1;
+        for (int i = history.size() - 1; i >= 0; i--) {
+            Message m = history.get(i);
+            if (!"user".equals(m.role)) continue;
+            if (isToolResultMessage(m)) continue;                       // 도구 결과도 user 역할로 저장된다: 진짜 사용자 질문만 센다
+            if (m.text != null && m.text.startsWith(FAKE_CALL_NOTICE.substring(0, 12))) continue;   // 교정 안내는 질문이 아니다
+            lastUser = i; break;
+        }
+        if (lastUser < 0) return null;
+        for (int i = lastUser + 1; i < history.size(); i++) if (isToolResultMessage(history.get(i))) return null;   // 이미 도구를 썼다
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (Tool t : tools) names.add(t.name());
+        String q = history.get(lastUser).text;
+        if ((q == null || q.isEmpty()) && history.get(lastUser).rawParts != null) {
+            StringBuilder sb = new StringBuilder();
+            for (int k = 0; k < history.get(lastUser).rawParts.length(); k++) sb.append(history.get(lastUser).rawParts.optJSONObject(k) == null ? "" : history.get(lastUser).rawParts.optJSONObject(k).optString("text", "")).append(' ');
+            q = sb.toString();
+        }
+        return RequiredTool.forQuestion(q, names);
+    }
+
+    /** 마지막 '진짜' 사용자 질문 글(도구 결과·교정 안내는 제외). */
+    static String lastUserQuestion(List<Message> history) {
+        for (int i = history.size() - 1; i >= 0; i--) {
+            Message m = history.get(i);
+            if (!"user".equals(m.role) || isToolResultMessage(m)) continue;
+            if (m.text != null && m.text.startsWith(FAKE_CALL_NOTICE.substring(0, 12))) continue;
+            String q = m.text;
+            if ((q == null || q.isEmpty()) && m.rawParts != null) {
+                StringBuilder sb = new StringBuilder();
+                for (int k = 0; k < m.rawParts.length(); k++) { JSONObject p = m.rawParts.optJSONObject(k); if (p != null) sb.append(p.optString("text", "")).append(' '); }
+                q = sb.toString();
+            }
+            return q == null ? "" : q;
+        }
+        return "";
+    }
+
+    private static boolean isToolResultMessage(Message m) {
+        if (m.rawParts == null) return false;
+        for (int i = 0; i < m.rawParts.length(); i++) { org.json.JSONObject p = m.rawParts.optJSONObject(i); if (p != null && p.has("functionResponse")) return true; }
+        return false;
     }
 
     /**
@@ -382,6 +432,11 @@ public class GeminiClient {
         java.util.List<String> recent = new java.util.ArrayList<>();        // 같은 호출 반복 감지
         java.util.List<Message> scratch = new java.util.ArrayList<>();      // 모델에게만 보이는 임시 교정 메시지(저장하지 않는다)
         int fakeRetries = 0;
+        // 질문에 맞는 도구만 보낸다(작은 모델은 도구 정의가 수십 개면 헷갈려 도구를 안 부르고 지어낸다). 도구가 이미 실행됐거나 전체 재요청 중이면 전체를 보낸다.
+        java.util.List<String> allNames = new java.util.ArrayList<>();
+        for (Tool t : tools) allNames.add(t.name());
+        final String question = lastUserQuestion(history);
+        boolean toolUsed = false, sendAll = false;
         fakeGaveUp = false;
         for (int round = 0; round < maxRounds; round++) {
             // 서버 응답을 기다리는 동안 '생각중...': 요청을 보내기 직전에 켜고, 첫 글자가 오거나(오류·취소 포함) 끝나면 반드시 끈다
@@ -399,10 +454,29 @@ public class GeminiClient {
             };
             if (inner != null) inner.onTurnStart();
             Turn turn;
+            final java.util.Set<String> sentNames = new java.util.HashSet<>();
+            List<Tool> sendTools = tools;
+            if (!toolUsed && !sendAll) {
+                String forcedName = forcedToolFor(history, tools);
+                sentNames.addAll(ToolSelect.selectNames(question, allNames, forcedName));
+                sendTools = new java.util.ArrayList<>();
+                for (Tool t : tools) if (sentNames.contains(t.name())) sendTools.add(t);
+            } else sentNames.addAll(allNames);
             List<Message> sendHist = scratch.isEmpty() ? history : new java.util.ArrayList<Message>(history);
             if (!scratch.isEmpty()) sendHist.addAll(scratch);
-            try { turn = streamTurn(systemPrompt, sendHist, tools, wrapped); }
+            try { turn = streamTurn(systemPrompt, sendHist, sendTools, wrapped); }
             finally { if (waitOn[0] && obs != null) { obs.onWait(false); waitOn[0] = false; } }
+            if (!sendAll && !turn.calls.isEmpty()) {
+                boolean outside = false;
+                for (JSONObject c : turn.calls) if (!sentNames.contains(c.optString("name"))) outside = true;
+                if (outside) {                                                  // 골라 보낸 목록에 없는 도구를 불렀다: 필요한 도구가 빠졌던 것이니 전체 도구로 다시 요청한다
+                    sendAll = true;
+                    if (inner != null) inner.onTurnEnd(false);                  // 이 응답의 보류된 말은 버리지 않고 내보낸다(대개 추론이라 생각 풍선으로 간다)
+                    if (obs != null) obs.onNote("필요한 도구가 빠져 있어서 전체 도구로 다시 요청해요");
+                    round--;
+                    continue;
+                }
+            }
             boolean faked = inner != null && inner.onTurnEnd(!turn.calls.isEmpty());   // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보내고, 글로만 흉내 낸 응답인지 알려 준다
             if (faked && turn.calls.isEmpty() && fakeRetries < FAKE_CALL_RETRIES) {
                 fakeRetries++;
@@ -430,6 +504,7 @@ public class GeminiClient {
                 String sig = name + "|" + args.toString();
                 recent.add(sig);
                 String result;
+                toolUsed = true;                                                // 도구가 실행됐다: 다음 단계부터는 전체 도구를 보내 연쇄 호출이 막히지 않게 한다
                 Tool t = byName.get(name);
                 boolean repeated = recent.size() >= REPEAT_LIMIT;
                 for (int k = 1; repeated && k <= REPEAT_LIMIT; k++) if (!recent.get(recent.size() - k).equals(sig)) repeated = false;

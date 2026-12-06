@@ -73,7 +73,7 @@ public final class HeadLayout {
      */
     public static final class Phone {
         public final int top, maxBodyH, tipY;
-        Phone(int top, int maxBodyH, int tipY) { this.top = top; this.maxBodyH = maxBodyH; this.tipY = tipY; }
+        public Phone(int top, int maxBodyH, int tipY) { this.top = top; this.maxBodyH = maxBodyH; this.tipY = tipY; }
     }
 
     /** 풍선 아래 끝이 머리끝 아래로 내려와도 되는 최대 거리(px 가 아니라 모델 높이 대비 비율). 머리카락·이마까지만 가리고 눈(0.42)은 남긴다. */

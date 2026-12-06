@@ -1,0 +1,121 @@
+"""OpenAI 형식 가짜 서버: 받은 요청을 /tmp/oa/last_req.json 에 저장하고, 시나리오에 따라 표준 스트림을 돌려준다."""
+import json, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+LOG = "/tmp/oa/reqs.jsonl"
+
+def sse(obj): return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
+def chunk(delta, fin=None): return {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "google/gemma-4-E4B-it", "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path.endswith("/models"):
+            b = json.dumps({"object": "list", "data": [{"id": "google/gemma-4-E4B-it", "object": "model"}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+        else: self.send_response(404); self.end_headers()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0)); body = json.loads(self.rfile.read(n) or b"{}")
+        open(LOG, "a", encoding="utf-8").write(json.dumps({"auth": self.headers.get("Authorization"), "path": self.path, "body": body}, ensure_ascii=False) + "\n")
+        msgs = body.get("messages", []); last = msgs[-1] if msgs else {}
+        if "DELAY_MODE" in json.dumps(msgs, ensure_ascii=False): time.sleep(2.0)       # 시험용: GPU 가 늦게 응답하는 상황 흉내
+        text = json.dumps(last, ensure_ascii=False)
+        mode = "error" if "ERR_MODE" in text else ("tool" if (body.get("tools") and last.get("role") == "user" and "도구써" in text) else "text")
+        if mode == "error":
+            b = json.dumps({"detail": "The requested GPU duration (450s) is larger than the maximum allowed."}).encode()
+            self.send_response(500); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b); return
+        if not body.get("stream"):
+            msg = {"role": "assistant", "content": "[expr:happy]안녕하세요!"}
+            b = json.dumps({"id": "c", "object": "chat.completion", "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b); return
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+        w = self.wfile
+        w.write(sse(chunk({"role": "assistant"}))); w.flush()
+        last_user = next((m for m in reversed(msgs) if m.get("role") == "user"), {})
+        reason = "REASON_MODE" in json.dumps(last_user, ensure_ascii=False)               # 가장 최근 사용자 질문만 본다(이전 대화 기록은 무시)
+        # 마지막 사용자 메시지 뒤에 도구 결과가 있는가
+        idx = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
+        has_tool_result = any(m.get("role") == "tool" for m in msgs[idx + 1:])
+        if "FORCE_MODE" in json.dumps(last_user, ensure_ascii=False) and body.get("tools"):
+            # tool_choice 로 도구가 지정된 요청이면 실제로 호출하고, 지정이 없으면 도구 없이 시간을 지어낸다(실제 서버 모델의 문제 재현)
+            tc = body.get("tool_choice")
+            open("/tmp/oa/last_tool_choice.json", "w", encoding="utf-8").write(json.dumps(tc, ensure_ascii=False))
+            if has_tool_result:
+                for t in ["지금은 ", "오후 3시예요."]:
+                    w.write(sse(chunk({"content": t}))); w.flush()
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            if isinstance(tc, dict) and tc.get("function", {}).get("name"):
+                nm = tc["function"]["name"]
+                w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_force", "type": "function", "function": {"name": nm, "arguments": '{"action": "now"}'}}]})))
+                w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            for t in ["지금은 ", "오후 2시 30분이에요. (지어낸 시간)"]:
+                w.write(sse(chunk({"content": t}))); w.flush()
+            w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if "MISSING_MODE" in json.dumps(last_user, ensure_ascii=False) and body.get("tools"):
+            # 모델이 목록에 없을 수도 있는 도구(read_file)를 부른다. 서버가 받은 도구 목록에 read_file 이 없으면 그래도 호출한다(필요한 도구가 빠졌던 상황)
+            names = [t["function"]["name"] for t in body["tools"]]
+            if has_tool_result:
+                for t in ["파일을 읽었어요."]:
+                    w.write(sse(chunk({"content": t}))); w.flush()
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_miss", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path": "a.txt"}'}}]})))
+            w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        fake_mode = any("FAKE_MODE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user")
+        if fake_mode and body.get("tools"):
+            # 도구를 글로만 흉내 낸다. '실제 도구 호출 기능으로 부르세요' 교정 메시지를 받으면 그때 실제로 호출하고, 결과를 받으면 최종 답.
+            corrected = any("실제로는 부르지" in json.dumps(m, ensure_ascii=False) or "실제 도구는 부르지" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user")
+            got_result = any(m.get("role") == "tool" for m in msgs)
+            always_fake = any("ALWAYS_FAKE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user")
+            if got_result:
+                for t in ["계산해 보니 ", "답은 둘이에요."]:
+                    w.write(sse(chunk({"content": t}))); w.flush()
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            if corrected and not always_fake:
+                w.write(sse(chunk({"content": "알겠어요. 실제로 계산 도구를 부를게요."})))
+                w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_f1", "type": "function", "function": {"name": "calculator", "arguments": '{"expression": "1+1"}'}}]})))
+                w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            w.write(sse(chunk({"content": "(행동) calculator(1+1)"}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if "CHAIN_MODE" in json.dumps(last_user, ensure_ascii=False) and body.get("tools"):
+            # 연쇄: 마지막 사용자 질문 뒤에 쌓인 도구 결과 수 n 에 따라 추론+도구를 이어 간다(0:날짜, 1:계산 두 개 동시, 2:날씨 한 개, 3: 최종 답)
+            n = sum(1 for m in msgs[idx + 1:] if m.get("role") == "tool") if 'idx' in dir() else 0
+            steps = [("시간을 먼저 알아야겠어요. datetime_info 로 확인해 볼게요.", [("datetime_info", {"action": "now"})]),
+                     ("이제 계산을 두 개 한꺼번에 해야겠어요.", [("calculator", {"expression": "1+1"}), ("calculator", {"expression": "2*3"})]),
+                     ("마지막으로 날씨를 확인해야겠어요.", [("calculator", {"expression": "10-4"})])]
+            if n == 0: k = 0
+            elif n == 1: k = 1
+            elif n == 3: k = 2
+            else: k = 3
+            if k < 3:
+                txt, calls = steps[k]
+                w.write(sse(chunk({"content": txt})))
+                for ci, (nm, ar) in enumerate(calls):
+                    w.write(sse(chunk({"tool_calls": [{"index": ci, "id": f"call_{k}_{ci}", "type": "function", "function": {"name": nm, "arguments": json.dumps(ar)}}]})))
+                w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            for t in ["모든 확인이 ", "끝났어요. ", "답은 여섯이에요."]:
+                w.write(sse(chunk({"content": t}))); w.flush()
+            w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if reason and not has_tool_result and body.get("tools"):
+            # 사용자 사례 재현: [think:] 태그 없이 평문으로 추론 + 도구 호출 문법까지 글로 쓰고, 같은 응답에 tool_calls 를 함께 보낸다
+            reasoning = '현재 시간이 몇 시인지 묻는 질문이네요. 시간 정보를 확인해야겠어요. datetime_info 도구를 사용해서 현재 시간을 확인해야겠어요. datetime_info(action="now")'
+            for i in range(0, len(reasoning), 9):
+                w.write(sse(chunk({"content": reasoning[i:i+9]}))); w.flush()
+            w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_r1", "type": "function", "function": {"name": "datetime_info", "arguments": '{"action": "now"}'}}]})))
+            w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if reason and has_tool_result:
+            for t in ["지금은 ", "오후 8시 30분이에요. ", "저녁 드셨어요?"]:
+                w.write(sse(chunk({"content": t}))); w.flush()
+            w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if mode == "tool":
+            w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "avatar_gesture", "arguments": ""}}]})))
+            for part in ['{"na', 'me": "wa', 've"}']:
+                w.write(sse(chunk({"tool_calls": [{"index": 0, "function": {"arguments": part}}]}))); w.flush(); time.sleep(0.02)
+            w.write(sse(chunk({}, "tool_calls")))
+        else:
+            slow = "SLOW_MODE" in json.dumps(last_user, ensure_ascii=False)
+            for t in ["[expr:happy]", "안녕", "하세요! ", "저는 ", "아바타예요. ", "만나서 ", "반가워요. ", "오늘은 ", "뭐 하고 ", "싶으세요?"]:
+                w.write(sse(chunk({"content": t}))); w.flush(); time.sleep(0.4 if slow else 0.02)
+            w.write(sse(chunk({}, "stop")))
+        w.write(b"data: [DONE]\n\n"); w.flush()
+
+if __name__ == "__main__":
+    open(LOG, "w").close()
+    ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 8765), H).serve_forever()

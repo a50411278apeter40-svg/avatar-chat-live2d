@@ -550,6 +550,8 @@ class App:
             self.heard.config(text="")
             if not (self.busy or self.player.busy):
                 self.ask(ev[1])
+            elif ev[1] and ev[1].strip():
+                self._queued_voice = (getattr(self, "_queued_voice", "") + " " + ev[1]).strip()     # AI 가 생각·말하는 중에 한 말은 버리지 않고 끝난 뒤 보낸다
         elif kind == "mic":
             self.set_mic(ev[1])
         elif kind == "error":
@@ -606,6 +608,9 @@ class App:
         self.thought.set_anchor(*self.overlay.head_anchor(), self.overlay.window_rect(), self.overlay.head_center())
         self._place_input()
 
+        if getattr(self, "_queued_voice", "") and not (self.busy or self.player.busy):
+            q, self._queued_voice = self._queued_voice, ""
+            self.ask(q)                                    # 기다리던 음성 문장을 이제 보낸다(첨부가 있으면 함께)
         if self._pending_turn_done and not self.player.busy:
             self._pending_turn_done = False
             self.bubble.hide(after_ms=2600)

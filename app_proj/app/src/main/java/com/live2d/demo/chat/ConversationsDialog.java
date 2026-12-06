@@ -146,6 +146,11 @@ public class ConversationsDialog {
         root.addView(row);
 
         dlg.setContentView(root);
+        // 키보드가 올라오면 이 창을 줄여서 검색창·아래 버튼이 키보드에 가려지지 않게 한다(이 창은 시스템바를 숨기지 않아 adjustResize 가 정상 동작한다).
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+            dlg.getWindow().setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+        }
         refresh();
         showContent(selected);
         dlg.show();

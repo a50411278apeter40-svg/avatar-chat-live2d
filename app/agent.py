@@ -22,7 +22,8 @@ from llm_config import API_KEY, BASE_URL, MAX_RETRIES, MODEL, TIMEOUT
 from extra_tools import build_extra_tools, SCREEN, work_dir
 from more_tools import build_more_tools
 from prompts import build_system_prompt
-from stream_parser import Segment, StreamParser, strip_tags
+from stream_parser import Segment, StreamParser, strip_tags, required_tool_for
+from tool_select import select_tool_names
 
 DEFAULT_MODEL = MODEL
 FAKE_CALL_RETRIES = 2     # 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때, 교정 메시지를 넣어 같은 단계를 다시 요청하는 최대 횟수
@@ -117,7 +118,9 @@ class AvatarAgent:
         self._tool_map = {t.name: t for t in self._tools}
         # 대화용 아바타라 깊은 추론이 필요 없다. '생각' 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
         llm = self._make_llm(model, temperature, streaming=True)
+        self._llm_base = llm
         self.llm = llm.bind_tools(self._tools)
+        self._forced_llms = {}                                # 필수 도구별로 tool_choice 를 지정한 바인딩(처음 쓸 때 만든다)
         # 요약 전용 모델(도구 없음, 낮은 온도)
         self._sum_llm = self._make_llm(model, 0.2, streaming=False)
         self.system = SystemMessage(content=build_system_prompt(catalog.name, catalog.describe()))
@@ -274,6 +277,18 @@ class AvatarAgent:
         finally:
             self._busy = False
 
+    def _llm_for(self, question, forced_tool):
+        """question 이 None 이면 전체 도구, 아니면 그 질문에 맞는 도구만 묶은 모델. forced_tool 이 있으면 tool_choice 로 강제한다."""
+        names = tuple(self._tool_map.keys()) if question is None else tuple(select_tool_names(question, self._tool_map.keys(), forced_tool))
+        key = (names, forced_tool)
+        hit = self._forced_llms.get(key)
+        if hit is None:
+            tools = [self._tool_map[n] for n in names]
+            llm = self._llm_base.bind_tools(tools, tool_choice=forced_tool) if forced_tool else self._llm_base.bind_tools(tools)
+            hit = (llm, frozenset(names))
+            self._forced_llms[key] = hit
+        return hit                                           # (모델, 이 모델에 묶은 도구 이름 집합)
+
     def _stream_reply(self, user_text, on_segment, on_token, atts, on_thought=None) -> str:
         self._wait_summary()                           # 요약 중이면 끝날 때까지 잠깐 대기(기록 꼬임 방지)
         cid = self.store.current_id                    # 이 응답이 속한 대화(응답 중 전환은 막혀 있다)
@@ -335,20 +350,29 @@ class AvatarAgent:
             for a in carry:
                 self._parser.add_action(a)
 
+        forced_tool = required_tool_for(user_text, tuple(self._tool_map.keys()))      # 이 질문에 꼭 필요한 도구(없으면 None)
+        tool_used = [False]                                # 이번 질문에서 도구가 실제로 실행됐는가(그 뒤엔 강제하지 않는다)
+        send_all = [False]                                 # True 면 이번 질문의 남은 요청은 전체 도구를 보낸다(골라 보낸 목록에 없는 도구를 모델이 불렀을 때)
         fake_retries = 0                                   # 도구를 글로만 흉내 낸 응답을 교정해 다시 요청한 횟수
         scratch: List[BaseMessage] = []                    # 모델에게만 보이는 임시 메시지(흉내 응답 + 교정 안내). 저장하지 않아 화면 기록에 사용자 말로 남지 않는다
         recent_calls: List[str] = []                       # 같은 호출 반복 감지
         hit_limit = True
 
         for _round in range(MAX_TOOL_ROUNDS + 1):
-            msgs = [self.system] + self.chat.for_model() + scratch      # scratch: 이번 단계에서만 쓰는 임시 교정 메시지(대화 기록에는 저장하지 않는다)
+            msgs = [self.system] + self.chat.for_model() + scratch
+            # 시각·계산·날씨·기기 상태처럼 도구로만 정확히 알 수 있는 질문은 서버의 tool_choice 로 그 도구를 강제한다(도구를 안 부르고 지어내는 것을 막는다).
+            # 이번 질문에서 도구 결과가 이미 나왔으면 모델이 다음 단계를 고르게 둔다.
+            # 질문에 맞는 도구만 보낸다(작은 모델은 도구 정의가 수십 개면 헷갈려 도구를 안 부르고 지어낸다). 도구가 이미 실행됐거나
+            # 전체로 다시 요청하는 중이면 전체를 보내 연쇄 호출이 막히지 않게 한다.
+            use_all = tool_used[0] or send_all[0]
+            round_llm, sent = self._llm_for(None if use_all else user_text, forced_tool if not tool_used[0] else None)      # scratch: 이번 단계에서만 쓰는 임시 교정 메시지(대화 기록에는 저장하지 않는다)
             stream_open[0] = False; hold_since[0] = 0.0
             turn_count["think"] = 0; turn_count["say"] = 0
             final: Optional[AIMessageChunk] = None
             thought("wait_start", "")                       # 서버로 요청을 보냈다: 응답이 올 때까지 생각 풍선에 '생각중...'
             waiting = True
             try:
-                for chunk in self.llm.stream(msgs):
+                for chunk in round_llm.stream(msgs):
                     if waiting:                             # 첫 조각이 왔다(서버는 도구가 있으면 한 번에 보낸다)
                         thought("wait_end", "")
                         waiting = False
@@ -374,6 +398,11 @@ class AvatarAgent:
                 break
 
             calls = getattr(final, "tool_calls", None) or []
+            if calls and sent and not send_all[0] and any(c.get("name") not in sent for c in calls):
+                send_all[0] = True                           # 모델이 골라 보낸 목록에 없는 도구를 불렀다: 필요한 도구가 빠졌던 것이니 전체 도구로 다시 요청한다
+                held.clear(); turn_count["think"] = 0; turn_count["say"] = 0
+                thought("note", "필요한 도구가 빠져 있어서 전체 도구로 다시 요청해요")
+                continue
             for seg in self._parser.flush():              # 남은 글자도 문장으로 확정한 뒤 한꺼번에 판정한다
                 emit(seg)
             # 도구를 실제로 부르지 않고 '(행동) calculator(1+1)' 처럼 글로만 흉내 냈나? (안전망이 생각으로 분류한 문장이 남아 있고 호출은 없다)
@@ -421,6 +450,7 @@ class AvatarAgent:
                 # 화면 조작 도구는 [텍스트, 이미지] 리스트를 돌려준다 -> Gemini 가 화면을 볼 수 있게 그대로 전달
                 content = res if isinstance(res, list) else str(res)
                 thought("observe", summarize_result(name, content))
+                tool_used[0] = True                                # 도구가 실행됐다: 다음 단계부터는 tool_choice 강제를 풀고 모델이 고르게 한다
                 self.chat.add(ToolMessage(content=content, tool_call_id=call["id"], name=name))
                 self._trim_old_images()
         if hit_limit and not self._cancel.is_set():
