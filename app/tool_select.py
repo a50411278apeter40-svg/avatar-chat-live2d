@@ -42,7 +42,7 @@ GROUPS = [
 _COMPILED = [(n, re.compile(rx, re.IGNORECASE), tools) for n, rx, tools in GROUPS]
 
 
-def select_tool_names(question: str, all_names, forced: str | None = None, keep_groups=()) -> list[str]:
+def select_tool_names(question: str, all_names, forced: str | None = None, keep_groups=(), extra_names=()) -> list[str]:
     """질문에 맞는 도구 이름 목록(all_names 에 있는 것만, 원래 순서 유지).
     keep_groups: 직전 대화에서 쓰던 그룹 이름들(이어 말할 때 도구가 갑자기 사라지지 않게)."""
     names = list(all_names)
@@ -56,7 +56,42 @@ def select_tool_names(question: str, all_names, forced: str | None = None, keep_
             chosen.update(t for t in tools if t in have)
     if forced and forced in have:
         chosen.add(forced)
+    for n in extra_names:                  # 직전에 쓰던 도구(후속 질문일 때 호출하는 쪽이 넘긴다)
+        if n in have:
+            chosen.add(n)
     return [n for n in names if n in chosen]
+
+
+def recent_tool_names(history_messages, limit_turns: int = 3) -> list[str]:
+    """최근 limit_turns 번의 사용자 질문 안에서 모델이 부른 도구 이름들(최신 순서 유지, 중복 제거).
+    '다시 해 봐'·'계속'처럼 키워드가 없는 후속 질문에서 직전에 쓰던 도구가 갑자기 사라지지 않게 할 때 쓴다.
+    history_messages: LangChain 메시지 목록(AIMessage.tool_calls 를 읽는다)."""
+    names: list[str] = []
+    turns = 0
+    for m in reversed(list(history_messages)):
+        kind = type(m).__name__
+        if kind == "HumanMessage":
+            turns += 1
+            if turns > limit_turns:
+                break
+            continue
+        for c in (getattr(m, "tool_calls", None) or []):
+            n = c.get("name") if isinstance(c, dict) else getattr(c, "name", None)
+            if n and n not in names:
+                names.append(n)
+    return names
+
+
+def is_followup(question: str) -> bool:
+    """키워드 없이 앞 대화를 잇는 짧은 후속 질문인가('다시 해 봐', '계속', '그거 해', '아니 이번엔 다른 거')."""
+    q = (question or "").strip()
+    if not q:
+        return False
+    # 짧다고 후속이 아니다('안녕', '고마워', '지금 몇 시야' 는 새 질문). 앞 대화를 잇는다는 표현이 분명할 때만 후속으로 본다.
+    return bool(_FOLLOWUP_RE.search(q)) and not any(rx.search(q) for _, rx, _ in _COMPILED)
+
+
+_FOLLOWUP_RE = re.compile(r"(다시\s*(?:해|한\s*번|시도|열|눌|실행|해봐|해\s*봐)?|계속|이어서|또\s*해|그거|그걸|아까|방금|똑같이|한\s*번\s*더|마저|retry|again|continue)", re.IGNORECASE)
 
 
 def groups_hit(question: str) -> list[str]:

@@ -32,6 +32,27 @@ public class GeminiClient {
 
     /** 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때 같은 단계를 다시 요청하는 최대 횟수. */
     public static final int FAKE_CALL_RETRIES = 2;
+    /** 도구를 부르겠다고 생각만 하고 실제로는 부르지 않은 경우의 안내(글로 도구 모양을 적은 것이 아니라 '~해야겠어요' 같은 계획만 말했다). */
+    public static final String PLAN_ONLY_NOTICE = "방금 답은 도구를 쓰겠다는 계획만 말하고 실제로 부르지는 않았어요. 설명 없이 지금 바로 필요한 도구를 실제 도구 호출 기능으로 부르세요. "
+            + "결과를 받은 뒤에 그 값으로 답하세요.";
+
+    /** 글에서 부르려던 도구 이름(가장 먼저 나온 것, 같은 위치면 긴 이름). 영문 식별자 경계에서만 맞는 것으로 본다. 없으면 null. 파이썬 stream_parser.tool_named_in 과 같다. */
+    public static String toolNamedIn(String text, java.util.Collection<String> names) {
+        if (text == null || text.isEmpty() || names == null) return null;
+        String best = null; int bestPos = -1;
+        for (String n : names) {
+            if (n == null || n.isEmpty()) continue;
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?<![A-Za-z0-9_])" + java.util.regex.Pattern.quote(n) + "(?![A-Za-z0-9_])").matcher(text);
+            if (m.find() && (best == null || m.start() < bestPos || (m.start() == bestPos && n.length() > best.length()))) { best = n; bestPos = m.start(); }
+        }
+        return best;
+    }
+
+    /** 글에 '이름(' 모양(도구 호출을 글로 적은 것)이 있는가. */
+    public static boolean isMimicOf(String text, String name) {
+        return name != null && text != null && java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(name) + "\\s*\\(").matcher(text).find();
+    }
+
     public static final String FAKE_CALL_NOTICE = "방금 답에 도구 호출을 글자로 적었지만 실제 도구는 부르지 않았어요. 도구는 글로 쓰면 실행되지 않아요. "
             + "필요한 도구를 반드시 실제 도구 호출 기능으로 부르고, 결과를 받은 뒤에 그 값으로 답하세요.";
 
@@ -78,6 +99,11 @@ public class GeminiClient {
     public static String buildBodyForTest(String sys, List<Message> h, List<Tool> tools) throws JSONException { return buildBody("google/gemma-4-E4B-it", sys, h, 0.9, tools, true); }
 
     static String buildBody(String model, String systemPrompt, List<Message> history, double temperature, List<Tool> tools, boolean stream) throws JSONException {
+        return buildBody(model, systemPrompt, history, temperature, tools, stream, null);
+    }
+
+    /** retryForce: 도구를 부르겠다고만 하고 안 부른 응답을 다시 요청할 때 강제할 도구 이름 또는 "required"(아무 도구나 하나는 반드시). null 이면 질문 기준 강제만. */
+    static String buildBody(String model, String systemPrompt, List<Message> history, double temperature, List<Tool> tools, boolean stream, String retryForce) throws JSONException {
         JSONObject body = new JSONObject();
         body.put("model", model);
         body.put("stream", stream);
@@ -98,7 +124,11 @@ public class GeminiClient {
             // 시각·계산·날씨·기기 상태처럼 도구로만 정확히 알 수 있는 질문은 서버의 tool_choice 로 그 도구를 강제한다
             // (서버가 'You MUST call the tool ...' 를 모델에게 덧붙인다). 도구 결과가 이미 왔으면 auto 로 둬 다음 단계는 모델이 고른다.
             String forced = forcedToolFor(history, tools);
-            if (forced != null) body.put("tool_choice", new JSONObject().put("type", "function").put("function", new JSONObject().put("name", forced)));
+            if (retryForce != null) {
+                // 재요청: 모델이 부르려던 도구를 지정하거나, 못 찾았으면 아무 도구나 하나는 반드시 부르게 한다. 도구 결과가 이미 오면(forcedToolFor 가 null) 호출하는 쪽이 retryForce 를 null 로 둔다.
+                if ("required".equals(retryForce)) body.put("tool_choice", "required");
+                else body.put("tool_choice", new JSONObject().put("type", "function").put("function", new JSONObject().put("name", retryForce)));
+            } else if (forced != null) body.put("tool_choice", new JSONObject().put("type", "function").put("function", new JSONObject().put("name", forced)));
         }
         return body.toString();
     }
@@ -124,6 +154,24 @@ public class GeminiClient {
             q = sb.toString();
         }
         return RequiredTool.forQuestion(q, names);
+    }
+
+    /** 최근 limitTurns 번의 사용자 질문 안에서 모델이 부른 도구 이름들(중복 제거). '다시 해 봐' 같은 후속 질문에서 직전에 쓰던 도구를 이어 보낼 때 쓴다. */
+    static java.util.List<String> recentToolNames(List<Message> history, int limitTurns) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        int turns = 0;
+        for (int i = history.size() - 1; i >= 0; i--) {
+            Message m = history.get(i);
+            if ("user".equals(m.role) && !isToolResultMessage(m)) { if (++turns > limitTurns) break; continue; }
+            if (!"model".equals(m.role) || m.rawParts == null) continue;
+            for (int k = 0; k < m.rawParts.length(); k++) {
+                JSONObject p = m.rawParts.optJSONObject(k);
+                JSONObject fc = p == null ? null : p.optJSONObject("functionCall");
+                String n = fc == null ? "" : fc.optString("name", "");
+                if (!n.isEmpty() && !names.contains(n)) names.add(n);
+            }
+        }
+        return names;
     }
 
     /** 마지막 '진짜' 사용자 질문 글(도구 결과·교정 안내는 제외). */
@@ -311,6 +359,9 @@ public class GeminiClient {
      * 응답의 파트 원본(함수 호출·thoughtSignature 포함)을 모아 Turn 으로 돌려준다.
      * 함수 호출이 있으면 turn.calls 가 비어 있지 않다.
      */
+    /** 이번 요청에만 쓰는 재요청 강제값(도구 이름 또는 "required"). 루프가 정하고, 도구가 실행되면 null 로 되돌린다. */
+    volatile String retryForce = null;
+
     public Turn streamTurn(String systemPrompt, List<Message> history, List<Tool> tools, Listener l) throws IOException {
         IOException last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -332,7 +383,7 @@ public class GeminiClient {
         HttpURLConnection c = null;
         try {
             byte[] bytes;
-            try { bytes = buildBody(model, systemPrompt, history, 0.9, tools, true).getBytes(StandardCharsets.UTF_8); }
+            try { bytes = buildBody(model, systemPrompt, history, 0.9, tools, true, retryForce).getBytes(StandardCharsets.UTF_8); }
             catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
             c = open(300000, bytes);
             int code = c.getResponseCode();
@@ -431,12 +482,16 @@ public class GeminiClient {
         for (Tool t : tools) byName.put(t.name(), t);
         java.util.List<String> recent = new java.util.ArrayList<>();        // 같은 호출 반복 감지
         java.util.List<Message> scratch = new java.util.ArrayList<>();      // 모델에게만 보이는 임시 교정 메시지(저장하지 않는다)
+        retryForce = null;                                                     // 새 질문은 강제 없이 시작한다(이전 질문의 재요청 강제가 남지 않게)
+        final boolean SELECT_TOOLS = false;                                    // 질문별 도구 선별: 끔(항상 전체 도구 전송)
         int fakeRetries = 0;
         // 질문에 맞는 도구만 보낸다(작은 모델은 도구 정의가 수십 개면 헷갈려 도구를 안 부르고 지어낸다). 도구가 이미 실행됐거나 전체 재요청 중이면 전체를 보낸다.
         java.util.List<String> allNames = new java.util.ArrayList<>();
         for (Tool t : tools) allNames.add(t.name());
         final String question = lastUserQuestion(history);
         boolean toolUsed = false, sendAll = false;
+        // '다시 해 봐'·'계속' 같은 후속 질문은 키워드가 없어 핵심 도구만 가는데, 직전에 쓰던 도구가 사라지면 모델이 호출 형식으로 못 내고 글로만 쓴다: 직전 도구를 함께 보낸다.
+        final java.util.List<String> followTools = ToolSelect.isFollowup(question) ? recentToolNames(history, 3) : new java.util.ArrayList<String>();
         fakeGaveUp = false;
         for (int round = 0; round < maxRounds; round++) {
             // 서버 응답을 기다리는 동안 '생각중...': 요청을 보내기 직전에 켜고, 첫 글자가 오거나(오류·취소 포함) 끝나면 반드시 끈다
@@ -456,9 +511,12 @@ public class GeminiClient {
             Turn turn;
             final java.util.Set<String> sentNames = new java.util.HashSet<>();
             List<Tool> sendTools = tools;
-            if (!toolUsed && !sendAll) {
+            // 도구는 항상 전체를 보낸다. 질문별로 골라 보내면(예전 4~19개) 모델이 쓰려던 도구가 목록에 없어서 호출 형식으로 못 내고 '~해야겠다'는 생각만 하다 끝났다.
+            // 시간·계산·날씨 같은 확실한 질문은 tool_choice 로 해당 도구를 강제하는 것만 유지한다.
+            if (!SELECT_TOOLS) sentNames.addAll(allNames);
+            else if (!toolUsed && !sendAll && fakeRetries == 0) {
                 String forcedName = forcedToolFor(history, tools);
-                sentNames.addAll(ToolSelect.selectNames(question, allNames, forcedName));
+                sentNames.addAll(ToolSelect.selectNames(question, allNames, forcedName, followTools));
                 sendTools = new java.util.ArrayList<>();
                 for (Tool t : tools) if (sentNames.contains(t.name())) sendTools.add(t);
             } else sentNames.addAll(allNames);
@@ -480,14 +538,17 @@ public class GeminiClient {
             boolean faked = inner != null && inner.onTurnEnd(!turn.calls.isEmpty());   // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보내고, 글로만 흉내 낸 응답인지 알려 준다
             if (faked && turn.calls.isEmpty() && fakeRetries < FAKE_CALL_RETRIES) {
                 fakeRetries++;
-                if (obs != null) obs.onNote("도구를 글로만 적어서 실제로 부르도록 다시 요청해요");
+                String named = toolNamedIn(turn.text, allNames);                  // 모델이 부르려던 도구(글에 이름이 있으면)
+                boolean mimic = isMimicOf(turn.text, named);                       // '이름(인자)' 모양으로 적었나, 아니면 '~해야겠어요' 처럼 계획만 말했나
+                retryForce = named != null ? named : "required";                   // 그 도구를 tool_choice 로 지정해 반드시 실제로 부르게 한다(못 찾으면 아무 도구나 하나는 부르게)
+                if (obs != null) obs.onNote((mimic ? "도구를 글로만 적어서" : "도구를 부르겠다고만 하고 안 불러서") + " 실제로 부르도록 다시 요청해요");
                 // 흉내 낸 응답과 교정 안내는 모델에게만 보이는 임시 메시지다: 이번 요청에만 쓰고 저장된 대화(history)에는 남기지 않는다
                 scratch.add(new Message("model", turn.text));
-                scratch.add(new Message("user", FAKE_CALL_NOTICE));
+                scratch.add(new Message("user", mimic ? FAKE_CALL_NOTICE : PLAN_ONLY_NOTICE));
                 round--;                                                       // 같은 단계를 다시 요청(라운드를 소모하지 않는다)
                 continue;
             }
-            if (faked && turn.calls.isEmpty()) { fakeGaveUp = true; return all.toString(); }        // 재시도를 다 썼다: 컨트롤러가 사용자에게 안내한다
+            if (faked && turn.calls.isEmpty()) { fakeGaveUp = true; retryForce = null; return all.toString(); }        // 재시도를 다 썼다: 컨트롤러가 사용자에게 안내한다
             scratch.clear();                                                   // 정상 응답이 나왔으니 임시 교정 메시지는 버린다
             all.append(turn.text);
             if (turn.calls.isEmpty()) return all.toString();
@@ -505,6 +566,7 @@ public class GeminiClient {
                 recent.add(sig);
                 String result;
                 toolUsed = true;                                                // 도구가 실행됐다: 다음 단계부터는 전체 도구를 보내 연쇄 호출이 막히지 않게 한다
+                retryForce = null;                                              // 재요청 강제도 푼다(안 풀면 도구 결과를 받고도 또 도구를 부르도록 강제당해 최종 답을 못 한다)
                 Tool t = byName.get(name);
                 boolean repeated = recent.size() >= REPEAT_LIMIT;
                 for (int k = 1; repeated && k <= REPEAT_LIMIT; k++) if (!recent.get(recent.size() - k).equals(sig)) repeated = false;

@@ -5,6 +5,7 @@
 - 도구 호출이 나오면 실행하고 결과를 모델에 돌려준 뒤 이어서 스트리밍한다(최대 N회).
 """
 from __future__ import annotations
+import re
 import os
 import threading
 import time
@@ -22,13 +23,16 @@ from llm_config import API_KEY, BASE_URL, MAX_RETRIES, MODEL, TIMEOUT
 from extra_tools import build_extra_tools, SCREEN, work_dir
 from more_tools import build_more_tools
 from prompts import build_system_prompt
-from stream_parser import Segment, StreamParser, strip_tags, required_tool_for
-from tool_select import select_tool_names
+from stream_parser import tool_named_in, Segment, StreamParser, strip_tags, required_tool_for
+from tool_select import select_tool_names, recent_tool_names, is_followup
 
 DEFAULT_MODEL = MODEL
 FAKE_CALL_RETRIES = 2     # 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때, 교정 메시지를 넣어 같은 단계를 다시 요청하는 최대 횟수
 FAKE_CALL_NOTICE = ("방금 답에 도구 호출을 글자로 적었지만 실제 도구는 부르지 않았어요. 도구는 글로 쓰면 실행되지 않아요. "
                     "필요한 도구를 반드시 실제 도구 호출 기능으로 부르고, 결과를 받은 뒤에 그 값으로 답하세요.")
+# 도구를 부르겠다고 생각만 하고 실제로는 부르지 않은 경우의 안내(글로 도구 모양을 적은 것이 아니라 '~해야겠어요' 같은 계획만 말했다)
+PLAN_ONLY_NOTICE = ("방금 답은 도구를 쓰겠다는 계획만 말하고 실제로 부르지는 않았어요. 설명 없이 지금 바로 필요한 도구를 실제 도구 호출 기능으로 부르세요. "
+                    "결과를 받은 뒤에 그 값으로 답하세요.")
 HOLD_LIMIT_S = 0.8        # 말 문장을 '도구를 부르는 응답인지' 알기 위해 잡아 두는 최대 시간(초). 한 번에 응답하는 서버는 그 안에 다 오고, 진짜 스트리밍이면 최대 이만큼만 늦어진다
 MAX_TOOL_ROUNDS = 40   # ReAct: 생각 -> 도구 -> 관찰을 이 횟수까지 이어 간다(화면 조작·조사·코딩은 수십 단계가 필요하다)
 REPEAT_LIMIT = 3       # 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지)
@@ -95,6 +99,9 @@ def summarize_result(name: str, content) -> str:
     if t.startswith(("도구 오류", "오류", "경고")):
         return ("⚠ " + t) if len(t) <= 90 else "⚠ " + t[:87] + "…"
     return f"결과({len(t)}자): " + (t if len(t) <= 80 else t[:77] + "…")
+
+
+SELECT_TOOLS = False        # 질문별 도구 선별: 끔(항상 전체 도구 전송)
 
 
 class AvatarAgent:
@@ -277,14 +284,15 @@ class AvatarAgent:
         finally:
             self._busy = False
 
-    def _llm_for(self, question, forced_tool):
-        """question 이 None 이면 전체 도구, 아니면 그 질문에 맞는 도구만 묶은 모델. forced_tool 이 있으면 tool_choice 로 강제한다."""
-        names = tuple(self._tool_map.keys()) if question is None else tuple(select_tool_names(question, self._tool_map.keys(), forced_tool))
+    def _llm_for(self, question, forced_tool, extra=()):
+        """question 이 None 이면 전체 도구, 아니면 그 질문에 맞는 도구만 묶은 모델. forced_tool 이 있으면 tool_choice 로 강제한다.
+        extra: 직전 대화에서 쓰던 도구 이름들('다시 해 봐' 같은 후속 질문에서 그 도구가 사라지지 않게 함께 보낸다)."""
+        names = tuple(self._tool_map.keys()) if question is None else tuple(select_tool_names(question, self._tool_map.keys(), forced_tool, extra_names=extra))
         key = (names, forced_tool)
         hit = self._forced_llms.get(key)
         if hit is None:
             tools = [self._tool_map[n] for n in names]
-            llm = self._llm_base.bind_tools(tools, tool_choice=forced_tool) if forced_tool else self._llm_base.bind_tools(tools)
+            llm = self._llm_base.bind_tools(tools, tool_choice=forced_tool) if forced_tool else self._llm_base.bind_tools(tools)      # forced_tool: 도구 이름(그 도구를 강제) 또는 "required"(아무 도구나 하나는 반드시 부른다)
             hit = (llm, frozenset(names))
             self._forced_llms[key] = hit
         return hit                                           # (모델, 이 모델에 묶은 도구 이름 집합)
@@ -351,8 +359,11 @@ class AvatarAgent:
                 self._parser.add_action(a)
 
         forced_tool = required_tool_for(user_text, tuple(self._tool_map.keys()))      # 이 질문에 꼭 필요한 도구(없으면 None)
+        # '다시 해 봐'·'계속' 같은 짧은 후속 질문은 키워드가 없어 핵심 도구만 가는데, 직전에 쓰던 도구가 목록에서 사라지면 모델이 호출 형식으로 못 내고 글로만 쓴다.
+        follow_tools = tuple(recent_tool_names(self.chat.for_model())) if is_followup(user_text) else ()
         tool_used = [False]                                # 이번 질문에서 도구가 실제로 실행됐는가(그 뒤엔 강제하지 않는다)
         send_all = [False]                                 # True 면 이번 질문의 남은 요청은 전체 도구를 보낸다(골라 보낸 목록에 없는 도구를 모델이 불렀을 때)
+        retry_force = [None]                               # 재요청 때 강제할 도구 이름 또는 "required"
         fake_retries = 0                                   # 도구를 글로만 흉내 낸 응답을 교정해 다시 요청한 횟수
         scratch: List[BaseMessage] = []                    # 모델에게만 보이는 임시 메시지(흉내 응답 + 교정 안내). 저장하지 않아 화면 기록에 사용자 말로 남지 않는다
         recent_calls: List[str] = []                       # 같은 호출 반복 감지
@@ -364,8 +375,10 @@ class AvatarAgent:
             # 이번 질문에서 도구 결과가 이미 나왔으면 모델이 다음 단계를 고르게 둔다.
             # 질문에 맞는 도구만 보낸다(작은 모델은 도구 정의가 수십 개면 헷갈려 도구를 안 부르고 지어낸다). 도구가 이미 실행됐거나
             # 전체로 다시 요청하는 중이면 전체를 보내 연쇄 호출이 막히지 않게 한다.
-            use_all = tool_used[0] or send_all[0]
-            round_llm, sent = self._llm_for(None if use_all else user_text, forced_tool if not tool_used[0] else None)      # scratch: 이번 단계에서만 쓰는 임시 교정 메시지(대화 기록에는 저장하지 않는다)
+            use_all = (not SELECT_TOOLS) or tool_used[0] or send_all[0] or fake_retries > 0       # 도구는 항상 전체를 보낸다(질문별 선별은 모델이 쓰려던 도구를 목록에서 빼서 '해야겠다'는 생각만 하게 만들었다). 시간·계산·날씨는 tool_choice 강제만 유지
+            # 재요청 중이면 모델이 부르려던 도구를 강제한다. 단 도구가 한 번 실행되면(tool_used) 강제를 풀어야 한다: 안 풀면 도구 결과를 받고도 또 도구를 부르도록 강제당해 최종 답을 못 한다.
+            force_now = None if tool_used[0] else (retry_force[0] if (retry_force[0] and fake_retries > 0) else forced_tool)
+            round_llm, sent = self._llm_for(None if use_all else user_text, force_now, follow_tools)      # scratch: 이번 단계에서만 쓰는 임시 교정 메시지(대화 기록에는 저장하지 않는다)
             stream_open[0] = False; hold_since[0] = 0.0
             turn_count["think"] = 0; turn_count["say"] = 0
             final: Optional[AIMessageChunk] = None
@@ -411,9 +424,13 @@ class AvatarAgent:
             if faked and fake_retries < FAKE_CALL_RETRIES:
                 fake_retries += 1
                 release(True)                              # 그 글은 말하지 않고 생각 풍선에만 보인다
-                thought("note", "도구를 글로만 적어서 실제로 부르도록 다시 요청해요")
+                said_text = final.content if isinstance(final.content, str) else ""
+                named = tool_named_in(said_text, tuple(self._tool_map.keys()))      # 모델이 부르려던 도구(글에 이름이 있으면)
+                mimic = bool(named) and re.search(re.escape(named) + r"\s*\(", said_text) is not None      # '이름(인자)' 모양으로 적었나, 아니면 '~해야겠어요' 처럼 계획만 말했나
+                retry_force[0] = named or "required"       # 그 도구를 tool_choice 로 지정해 반드시 실제로 부르게 한다(못 찾으면 아무 도구나 하나는 부르게)
+                thought("note", ("도구를 글로만 적어서" if mimic else "도구를 부르겠다고만 하고 안 불러서") + " 실제로 부르도록 다시 요청해요")
                 scratch.append(AIMessage(content=final.content, tool_calls=[]))
-                scratch.append(HumanMessage(content=FAKE_CALL_NOTICE))
+                scratch.append(HumanMessage(content=FAKE_CALL_NOTICE if mimic else PLAN_ONLY_NOTICE))
                 continue                                   # 같은 단계를 다시 요청한다
             if faked:                                      # 재시도를 다 썼는데도 계속 글로만 흉내 낸다: 사용자가 아무 답도 못 듣지 않게 한 문장 말한다
                 release(True)

@@ -387,3 +387,19 @@ def is_only_fake_tool_calls(text: str) -> bool:
             return False
         any_line = True
     return any_line
+
+
+def tool_named_in(text: str, tool_names) -> str | None:
+    """모델이 쓴 글(생각·흉내)에서 부르려던 도구 이름을 찾는다(가장 먼저 나온 것). 없으면 None.
+    '도구를 부르려다 생각만 하고 끝난' 응답을 다시 요청할 때, 그 도구를 tool_choice 로 지정해 실제로 부르게 하려고 쓴다.
+    이름은 영문 식별자 경계에서만 맞는 것으로 본다(예: 'read_file' 안의 'read' 는 아님)."""
+    if not text or not tool_names:
+        return None
+    best, best_pos = None, None
+    for n in tool_names:
+        if not n:
+            continue
+        m = re.search(r"(?<![A-Za-z0-9_])" + re.escape(n) + r"(?![A-Za-z0-9_])", text)
+        if m and (best_pos is None or m.start() < best_pos or (m.start() == best_pos and len(n) > len(best))):
+            best, best_pos = n, m.start()
+    return best

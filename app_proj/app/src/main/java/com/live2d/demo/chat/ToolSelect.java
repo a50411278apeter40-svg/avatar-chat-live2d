@@ -49,6 +49,30 @@ public final class ToolSelect {
         return out;
     }
 
+    // '다시 해 봐'·'계속'·'그거' 처럼 앞 대화를 잇는 표현(파이썬 tool_select._FOLLOWUP_RE 와 같은 패턴). 짧다고 후속이 아니다('안녕', '고마워' 는 새 질문).
+    private static final Pattern FOLLOWUP = Pattern.compile("(다시\\s*(?:해|한\\s*번|시도|열|눌|실행|해봐|해\\s*봐)?|계속|이어서|또\\s*해|그거|그걸|아까|방금|똑같이|한\\s*번\\s*더|마저|retry|again|continue)", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+    /** 키워드 없이 앞 대화를 잇는 후속 질문인가(이어 말하기 표현이 있고 도구 그룹 키워드는 없다). */
+    public static boolean isFollowup(String question) {
+        String q = question == null ? "" : question.trim();
+        if (q.isEmpty()) return false;
+        if (!FOLLOWUP.matcher(q).find()) return false;
+        for (Pattern p : COMPILED) if (p.matcher(q).find()) return false;
+        return true;
+    }
+
+    /** 같은 질문 목록(extra)을 함께 보내는 선택: 후속 질문에서 직전에 쓰던 도구가 사라지지 않게 한다. */
+    public static List<String> selectNames(String question, List<String> allNames, String forced, Collection<String> extra) {
+        List<String> base = selectNames(question, allNames, forced);
+        if (extra == null || extra.isEmpty()) return base;
+        Set<String> have = new HashSet<>(allNames);
+        Set<String> chosen = new HashSet<>(base);
+        for (String n : extra) if (have.contains(n)) chosen.add(n);
+        List<String> out = new ArrayList<>();
+        for (String n : allNames) if (chosen.contains(n)) out.add(n);
+        return out;
+    }
+
     /** 걸린 그룹 이름들(시험·진단용). */
     public static List<String> groupsHit(String question) {
         List<String> out = new ArrayList<>();

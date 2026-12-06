@@ -59,6 +59,30 @@ class H(BaseHTTPRequestHandler):
                 w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
             w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_miss", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path": "a.txt"}'}}]})))
             w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if any("PLAN_MODE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user") and body.get("tools"):
+            # 사용자가 본 상황: 모델이 '~해야겠어요'라고 생각만 하고 도구를 안 부른다. tool_choice 로 도구가 지정(또는 required)되면 그때는 실제로 부른다.
+            tc = body.get("tool_choice")
+            forced = tc if isinstance(tc, str) and tc == "required" else (tc.get("function", {}).get("name") if isinstance(tc, dict) else None)
+            names = [t["function"]["name"] for t in body["tools"]]
+            if has_tool_result:
+                w.write(sse(chunk({"content": "네이버를 열었어요."}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            if forced:
+                target = forced if forced in names else ("navigate_browser" if "navigate_browser" in names else names[0])
+                w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_p", "type": "function", "function": {"name": target, "arguments": '{"url": "https://www.naver.com"}'}}]})))
+                w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            think_txt = "[think:도구를 써서 열어야겠어요.]" if "NONAME" in json.dumps(msgs, ensure_ascii=False) else "[think:네이버를 열어야겠어요. navigate_browser 도구로 열어야겠어요.]"
+            w.write(sse(chunk({"content": think_txt}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if any("FOLLOW_MODE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user") and body.get("tools"):
+            # 사진의 상황 재현: 서버로 간 도구 목록에 navigate_browser 가 있으면 실제로 호출하고, 없으면 호출 형식으로 낼 수 없어 글로만 쓴다.
+            names = [t["function"]["name"] for t in body["tools"]]
+            if has_tool_result:
+                for t in ["네이버를 열었어요."]:
+                    w.write(sse(chunk({"content": t}))); w.flush()
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            if "navigate_browser" in names:
+                w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_nav", "type": "function", "function": {"name": "navigate_browser", "arguments": '{"url": "https://www.naver.com"}'}}]})))
+                w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            w.write(sse(chunk({"content": "navigate_browser(url='https://www.naver.com')"}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
         fake_mode = any("FAKE_MODE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user")
         if fake_mode and body.get("tools"):
             # 도구를 글로만 흉내 낸다. '실제 도구 호출 기능으로 부르세요' 교정 메시지를 받으면 그때 실제로 호출하고, 결과를 받으면 최종 답.
