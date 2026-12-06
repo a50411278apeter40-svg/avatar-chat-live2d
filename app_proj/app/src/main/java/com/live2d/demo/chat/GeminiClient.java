@@ -31,7 +31,7 @@ public class GeminiClient {
     }
 
     /** 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때 같은 단계를 다시 요청하는 최대 횟수. */
-    public static final int FAKE_CALL_RETRIES = 2;
+    public static final int FAKE_CALL_RETRIES = 0;     // 사용자 지시: 생각만 하고 도구를 안 불렀다고 자동으로 다시 요청하지 않는다(0=끔)
     /** 도구를 부르겠다고 생각만 하고 실제로는 부르지 않은 경우의 안내(글로 도구 모양을 적은 것이 아니라 '~해야겠어요' 같은 계획만 말했다). */
     public static final String PLAN_ONLY_NOTICE = "방금 답은 도구를 쓰겠다는 계획만 말하고 실제로 부르지는 않았어요. 설명 없이 지금 바로 필요한 도구를 실제 도구 호출 기능으로 부르세요. "
             + "결과를 받은 뒤에 그 값으로 답하세요.";
@@ -536,6 +536,7 @@ public class GeminiClient {
                 }
             }
             boolean faked = inner != null && inner.onTurnEnd(!turn.calls.isEmpty());   // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보내고, 글로만 흉내 낸 응답인지 알려 준다
+            // [사용자 지시] 생각만 하고 도구를 안 불렀다고 자동 재요청하지 않는다. FAKE_CALL_RETRIES 는 0 으로 두고 올리지 말 것(아래 블록은 꺼져 있다).
             if (faked && turn.calls.isEmpty() && fakeRetries < FAKE_CALL_RETRIES) {
                 fakeRetries++;
                 String named = toolNamedIn(turn.text, allNames);                  // 모델이 부르려던 도구(글에 이름이 있으면)
@@ -547,6 +548,31 @@ public class GeminiClient {
                 scratch.add(new Message("user", mimic ? FAKE_CALL_NOTICE : PLAN_ONLY_NOTICE));
                 round--;                                                       // 같은 단계를 다시 요청(라운드를 소모하지 않는다)
                 continue;
+            }
+            // 시각·날짜 질문이면 모델이 호출을 못 냈어도 앱이 datetime_info 를 대신 실행해 결과를 준다(자동 재요청이 아니다: 모델에게 다시 시키지 않고 앱이 직접 한다).
+            // 인자 없이(now) 안전하게 실행되는 도구만 대상이다. 계산·날씨는 식·도시를 잘못 뽑으면 틀린 값을 주므로 하지 않는다.
+            if (faked && turn.calls.isEmpty() && !toolUsed && byName.containsKey("datetime_info")
+                    && "datetime_info".equals(forcedToolFor(history, tools))) {
+                try {
+                    if (obs != null) { obs.onNote("모델이 도구를 못 불러서 앱이 대신 현재 시각을 확인했어요"); }
+                    JSONObject args = new JSONObject().put("action", "now");
+                    String callId = "app_" + System.currentTimeMillis();
+                    if (obs != null) obs.onToolStart("datetime_info", args);
+                    String result;
+                    try { result = byName.get("datetime_info").run(args); }
+                    catch (Throwable e) { result = "오류: " + e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage()); }
+                    if (result == null) result = "";
+                    if (obs != null) obs.onToolEnd("datetime_info", result);
+                    JSONObject fc = new JSONObject().put("name", "datetime_info").put("args", args).put("id", callId);
+                    history.add(new Message("model", new JSONArray().put(new JSONObject().put("functionCall", fc))));
+                    JSONObject fr = new JSONObject().put("name", "datetime_info").put("id", callId)
+                            .put("response", new JSONObject().put(result.startsWith("오류") ? "error" : "result", result));
+                    history.add(new Message("user", new JSONArray().put(new JSONObject().put("functionResponse", fr))));
+                    toolUsed = true; retryForce = null;
+                    scratch.clear();
+                    round--;                                                   // 결과를 가지고 모델이 최종 답을 한다(라운드를 소모하지 않는다)
+                    continue;
+                } catch (JSONException e) { /* 합성 실패: 아래 안내 문장으로 넘어간다 */ }
             }
             if (faked && turn.calls.isEmpty()) { fakeGaveUp = true; retryForce = null; return all.toString(); }        // 재시도를 다 썼다: 컨트롤러가 사용자에게 안내한다
             scratch.clear();                                                   // 정상 응답이 나왔으니 임시 교정 메시지는 버린다

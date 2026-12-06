@@ -27,7 +27,7 @@ from stream_parser import tool_named_in, Segment, StreamParser, strip_tags, requ
 from tool_select import select_tool_names, recent_tool_names, is_followup
 
 DEFAULT_MODEL = MODEL
-FAKE_CALL_RETRIES = 2     # 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때, 교정 메시지를 넣어 같은 단계를 다시 요청하는 최대 횟수
+FAKE_CALL_RETRIES = 0     # 사용자 지시: 생각만 하고 도구를 호출하지 않았다고 해서 자동으로 다시 요청하지 않는다(0=끔). 말 없이 생각만 있으면 한 문장만 말하고 끝낸다
 FAKE_CALL_NOTICE = ("방금 답에 도구 호출을 글자로 적었지만 실제 도구는 부르지 않았어요. 도구는 글로 쓰면 실행되지 않아요. "
                     "필요한 도구를 반드시 실제 도구 호출 기능으로 부르고, 결과를 받은 뒤에 그 값으로 답하세요.")
 # 도구를 부르겠다고 생각만 하고 실제로는 부르지 않은 경우의 안내(글로 도구 모양을 적은 것이 아니라 '~해야겠어요' 같은 계획만 말했다)
@@ -421,6 +421,7 @@ class AvatarAgent:
             # 도구를 실제로 부르지 않고 '(행동) calculator(1+1)' 처럼 글로만 흉내 냈나? (안전망이 생각으로 분류한 문장이 남아 있고 호출은 없다)
             # 흉내: 도구 호출은 없고, 말(최종 답)은 하나도 없이 생각으로 분류된 글만 있다(정상 응답은 말 문장이 있다)
             faked = (not calls) and turn_count["think"] > 0 and turn_count["say"] == 0
+            # [사용자 지시] 생각만 하고 도구를 안 불렀다고 자동 재요청하지 않는다. FAKE_CALL_RETRIES 는 0 으로 두고 올리지 말 것(아래 블록은 꺼져 있다).
             if faked and fake_retries < FAKE_CALL_RETRIES:
                 fake_retries += 1
                 release(True)                              # 그 글은 말하지 않고 생각 풍선에만 보인다
@@ -432,10 +433,27 @@ class AvatarAgent:
                 scratch.append(AIMessage(content=final.content, tool_calls=[]))
                 scratch.append(HumanMessage(content=FAKE_CALL_NOTICE if mimic else PLAN_ONLY_NOTICE))
                 continue                                   # 같은 단계를 다시 요청한다
-            if faked:                                      # 재시도를 다 썼는데도 계속 글로만 흉내 낸다: 사용자가 아무 답도 못 듣지 않게 한 문장 말한다
+            # 시각·날짜 질문이면, 모델이 호출을 못 냈어도 앱이 datetime_info 를 대신 실행해 결과를 준다(자동 재요청이 아니다: 모델에게 다시 시키지 않고 앱이 직접 한다).
+            # 이 도구는 인자 없이도(now) 안전하게 실행되는 것만 대상이다. 계산·날씨는 식·도시를 잘못 뽑으면 틀린 값을 주므로 하지 않는다.
+            if faked and not tool_used[0] and forced_tool == "datetime_info" and "datetime_info" in self._tool_map:
+                release(True)                              # 모델의 글은 말하지 않고 생각 풍선에만 보인다
+                thought("note", "모델이 도구를 못 불러서 앱이 대신 현재 시각을 확인했어요")
+                call = {"name": "datetime_info", "args": {"action": "now"}, "id": f"app_{int(time.time()*1000)}", "type": "tool_call"}
+                thought("act", describe_call("datetime_info", {"action": "now"}))
+                try:
+                    res = self._tool_map["datetime_info"].invoke({"action": "now"})
+                except Exception as e:
+                    res = f"도구 오류: {e}"
+                content = str(res)
+                thought("observe", summarize_result("datetime_info", content))
+                tool_used[0] = True
+                self.chat.add(AIMessage(content="", tool_calls=[call]))
+                self.chat.add(ToolMessage(content=content, tool_call_id=call["id"], name="datetime_info"))
+                continue                                   # 결과를 가지고 모델이 최종 답을 한다(도구가 실행됐으니 강제는 풀린다)
+            if faked:                                      # 자동 재요청은 하지 않는다. 사용자가 빈 화면만 보지 않게 한 문장만 말하고 끝낸다(생각은 풍선에 이미 보였다)
                 release(True)
-                say(Segment(text="죄송해요, 도구를 제대로 쓰지 못했어요. 다시 한 번 말씀해 주시겠어요?"))
-                self.chat.add(AIMessage(content="죄송해요, 도구를 제대로 쓰지 못했어요. 다시 한 번 말씀해 주시겠어요?", tool_calls=[]))
+                say(Segment(text="도구를 쓰려다 실행하지 못했어요. 한 번 더 말씀해 주시겠어요?"))
+                self.chat.add(AIMessage(content="도구를 쓰려다 실행하지 못했어요. 한 번 더 말씀해 주시겠어요?", tool_calls=[]))
                 hit_limit = False
                 break
             scratch.clear()                                # 정상 응답이 나왔으니 임시 교정 메시지는 버린다

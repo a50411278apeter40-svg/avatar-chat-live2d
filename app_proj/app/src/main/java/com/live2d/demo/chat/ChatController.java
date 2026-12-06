@@ -246,7 +246,7 @@ public class ChatController {
                     });
                     for (StreamParser.Segment s : parser.flush()) hold.add(s);
                     hold.endRound(false);                                          // 취소·오류 등으로 보류 중이던 문장이 남았다면 말로 내보낸다(말이 사라지지 않게)
-                    if (client.fakeGaveUp) for (final StreamParser.Segment s : new StreamParser().feedAll("죄송해요, 도구를 제대로 쓰지 못했어요. 다시 한 번 말씀해 주시겠어요?")) enqueueSay(s);   // 사용자가 아무 답도 못 듣지 않게
+                    if (client.fakeGaveUp) for (final StreamParser.Segment s : new StreamParser().feedAll("도구를 쓰려다 실행하지 못했어요. 한 번 더 말씀해 주시겠어요?")) enqueueSay(s);   // 사용자가 아무 답도 못 듣지 않게
                 } catch (Exception e) {
                     hold.endRound(false);
                     err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();

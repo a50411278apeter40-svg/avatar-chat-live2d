@@ -59,6 +59,12 @@ class H(BaseHTTPRequestHandler):
                 w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
             w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_miss", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path": "a.txt"}'}}]})))
             w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+        if any("IGNORE_MODE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user") and body.get("tools"):
+            # 사용자 스크린샷 재현: tool_choice 로 도구를 지정해도 모델이 무시하고 '~해야겠다'는 생각만 한다. 도구 결과가 오면 정상 답.
+            if has_tool_result:
+                res = [m for m in msgs if m.get("role") == "tool"][-1].get("content", "")
+                w.write(sse(chunk({"content": "지금은 " + str(res)[:40] + " 이에요."}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            w.write(sse(chunk({"content": "[think:현재 시간을 알려달라는 요청이니 datetime_info 도구를 'now' 액션으로 사용해야겠다.]"}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
         if any("PLAN_MODE" in json.dumps(m, ensure_ascii=False) for m in msgs if m.get("role") == "user") and body.get("tools"):
             # 사용자가 본 상황: 모델이 '~해야겠어요'라고 생각만 하고 도구를 안 부른다. tool_choice 로 도구가 지정(또는 required)되면 그때는 실제로 부른다.
             tc = body.get("tool_choice")
