@@ -102,8 +102,36 @@ def log(msg: str):
             pass
 
 
+HANG_SECONDS = 20          # 초기화 단계가 이 시간 넘게 안 바뀌면 '멈춤'으로 보고 모든 스레드의 스택을 남긴다
+_hang_file = None
+
+
+def _arm_watchdog():
+    """다음 단계가 오기 전까지의 시한을 건다. 시한이 지나면 파이썬이 모든 스레드의 현재 위치를 hang_stacks.txt 에 적는다.
+    (즉사하는 크래시는 native_crash.txt 에, 죽지 않고 멈춘 교착은 여기에 남는다. 에뮬레이터 위에서는 후자가 흔하다.)"""
+    global _hang_file
+    try:
+        if _hang_file is None:
+            _hang_file = open(log_dir() / "hang_stacks.txt", "a", encoding="utf-8", errors="replace")
+        _hang_file.write(f"\n===== {time.strftime('%H:%M:%S')} 이 시각에 시한을 걸었다(다음 단계가 {HANG_SECONDS}초 안에 안 오면 아래에 스택이 적힌다) =====\n")
+        _hang_file.flush()
+        faulthandler.cancel_dump_traceback_later()
+        faulthandler.dump_traceback_later(HANG_SECONDS, repeat=False, file=_hang_file, exit=False)
+    except Exception:
+        pass
+
+
+def disarm_watchdog():
+    """초기화가 끝났다(창이 뜬 뒤 등): 이후의 정상적인 대기는 멈춤으로 보지 않는다."""
+    try:
+        faulthandler.cancel_dump_traceback_later()
+    except Exception:
+        pass
+
+
 def step(name: str):
     """초기화 단계 기록. 즉시 디스크에 반영한다(프로세스가 바로 죽어도 남도록)."""
+    _arm_watchdog()
     try:
         with _lock, open(_trace_path or (log_dir() / "trace.txt"), "a", encoding="utf-8", errors="replace") as f:
             f.write(f"{time.strftime('%H:%M:%S')} {name}\n")
@@ -140,6 +168,79 @@ def fatal(title: str, text: str):
         except Exception:
             pass
     return shown
+
+
+def _phone_visible_dir():
+    """에뮬레이터(Winlator 등)에서 폰의 파일 앱으로 열어 볼 수 있는 폴더를 찾는다. 못 찾으면 None.
+    Winlator 는 안드로이드의 Download 폴더를 D: 등으로 연결해 두는 것이 일반적이다. 쓸 수 있는 첫 곳을 쓴다."""
+    cands = []
+    for drive in ("D", "E", "F", "G", "H"):
+        cands.append(Path(f"{drive}:/"))
+    for z in ("Z:/sdcard/Download", "Z:/storage/emulated/0/Download", "Z:/storage/emulated/0", "Z:/sdcard"):
+        cands.append(Path(z))
+    for base in cands:
+        try:
+            if not base.exists():
+                continue
+            d = base / "AvatarChat_logs"
+            d.mkdir(parents=True, exist_ok=True)
+            t = d / ".w"
+            t.write_text("x")
+            t.unlink()
+            return d
+        except Exception:
+            continue
+    return None
+
+
+def mirror_logs(reason: str = ""):
+    """현재 로그 파일들을 폰에서 보이는 폴더에 복사한다(실패해도 조용히 넘어간다). 위치는 로그에 남긴다."""
+    try:
+        import shutil
+        dst = _phone_visible_dir()
+        if dst is None:
+            return None
+        src = log_dir()
+        for name in ("trace.txt", "trace_prev.txt", "app.log", "native_crash.txt", "hang_stacks.txt", "errors.log"):
+            f = src / name
+            if f.exists():
+                try:
+                    shutil.copyfile(f, dst / name)
+                except Exception:
+                    pass
+        try:
+            (dst / "읽어보세요.txt").write_text(
+                "Avatar Chat 진단 파일입니다.\n"
+                "trace.txt: 시작 단계 기록(마지막 줄이 멈춘/죽은 단계)\n"
+                "native_crash.txt: 프로그램이 즉사한 원인\n"
+                "hang_stacks.txt: 죽지는 않고 멈췄을 때 각 스레드가 있던 위치\n"
+                "app.log: 일반 기록\n" + (f"\n복사 시점: {time.strftime('%H:%M:%S')} {reason}\n" if reason else ""),
+                encoding="utf-8")
+        except Exception:
+            pass
+        return dst
+    except Exception:
+        return None
+
+
+def start_mirror_thread(period_s: float = 5.0):
+    """백그라운드에서 몇 초마다 로그를 사본 폴더에 복사한다(프로세스가 갑자기 죽어도 직전 상태가 폰에 남게)."""
+    def run():
+        shown = False
+        while True:
+            try:
+                dst = mirror_logs()
+                if dst is not None and not shown:
+                    shown = True
+                    log(f"진단 파일 사본 위치(폰 파일 앱에서 열 수 있음): {dst}")
+            except Exception:
+                pass
+            time.sleep(period_s)
+    try:
+        th = threading.Thread(target=run, name="log-mirror", daemon=True)
+        th.start()
+    except Exception:
+        pass
 
 
 _installed = False
@@ -192,6 +293,7 @@ def install():
     log(f"시작 | frozen={getattr(sys, 'frozen', False)} | python={sys.version.split()[0]} | os={os.name} | "
         f"wine={'WINEPREFIX' in os.environ or 'WINELOADER' in os.environ} | exe={sys.executable}")
     step("0.crashlog 설치 완료")
+    start_mirror_thread()
 
 
 def optional(name: str, fn, fallback=None):

@@ -258,6 +258,7 @@ class App:
         self.bubble.show(hello, 1.5)
         self.bubble.hide(after_ms=6000 if not self.avatar_ok else 3500)
         step("7.초기화 완료, 메인 루프 시작")
+        crashlog.disarm_watchdog()          # 초기화가 끝났다: 이후의 정상 대기를 '멈춤'으로 오인하지 않게 한다
 
     # ---------------------------------------------------------------- 스크린샷용 숨김/복원 (UI 스레드에서 실행)
     def _on_ui(self, fn, timeout: float = 3.0):
@@ -647,6 +648,7 @@ def main():
         step("1.App 초기화 시작")
         App().run()
         step("정상 종료")
+        crashlog.mirror_logs("정상 종료")
     except SystemExit:
         raise
     except BaseException as e:
