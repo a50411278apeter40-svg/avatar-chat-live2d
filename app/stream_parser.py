@@ -30,9 +30,35 @@ MAX_THINK = 1200      # 생각 하나의 최대 길이(넘으면 거기서 잘�
 PLAN_WORDS = ("해야겠", "사용해서", "사용해야", "사용할게", "사용하겠", "호출", "써서", "써야", "써볼게", "써 볼게", "이용해서", "이용해야", "실행해야", "실행해서", "확인해야겠", "찾아봐야", "찾아봐야겠")
 
 
+# 모델이 프롬프트의 ReAct 예시 형식을 글로 따라 쓰는 경우: '(행동) calculator(1+1)', '[action] datetime_info(...)', '(관찰) 2' 처럼 라벨이 붙은 문장.
+# 이런 문장은 사용자에게 할 말이 아니라 추론·도구 흉내이므로 생각 풍선으로 보낸다.
+REACT_LABELS = ("행동", "관찰", "생각", "action", "observation", "thought", "think", "act", "observe")
+FINAL_LABELS = ("최종", "최종 답", "답", "final", "answer")           # 사용자에게 할 최종 답에 붙인 라벨: 라벨만 떼고 말한다
+REACT_LABEL_RE = re.compile(r"^\s*(?:\(\s*(?:" + "|".join(REACT_LABELS) + r")\s*\)|\[\s*(?:" + "|".join(REACT_LABELS) + r")\s*\])\s*[:：]?", re.IGNORECASE)
+
+FINAL_LABEL_RE = re.compile(r"^\s*(?:\(\s*(?:" + "|".join(FINAL_LABELS) + r")\s*\)|\[\s*(?:" + "|".join(FINAL_LABELS) + r")\s*\])\s*[:：]?\s*", re.IGNORECASE)
+
+# 도구 결과를 받기 전에 모델이 답을 지어내며 쓰는 자리표시자('지금 시각은 [time] 입니다.'). 이런 문장은 말하면 '지금 시각은 입니다.' 처럼 깨지므로 말하지 않는다.
+PLACEHOLDER_WORDS = ("time", "date", "datetime", "result", "results", "value", "answer", "output", "response", "data", "weather", "temperature", "temp", "number", "name", "city", "place",
+                     "current_time", "current_date", "now", "today", "sum", "total", "count", "price", "amount", "content", "text", "query", "tool_result", "calculation", "location")
+PLACEHOLDER_RE = re.compile(r"\[\s*(?:" + "|".join(sorted(PLACEHOLDER_WORDS, key=len, reverse=True)) + r")\s*\]", re.IGNORECASE)
+
+
+PLACEHOLDER_MARK = "\u2063"        # 보이지 않는 구분자(INVISIBLE SEPARATOR): 자리표시자가 있던 자리를 문장 안에 표시한다
+
+
+def has_placeholder(text: str) -> bool:
+    """문장에 자리표시자 표식이 있는가(파서가 '[time]' 을 지우면서 남긴 것)."""
+    return PLACEHOLDER_MARK in (text or "")
+
+
 def looks_like_reasoning(text: str, tool_names) -> bool:
     """말이 아니라 추론·도구 계획·도구 호출 글이면 True. tool_names: 이 앱에 등록된 도구 이름들."""
-    if not text or not tool_names:
+    if not text:
+        return False
+    if REACT_LABEL_RE.match(text):                          # (행동)/(관찰)/(생각)/(최종)/[action] 같은 ReAct 라벨로 시작
+        return True
+    if not tool_names:
         return False
     names = [n for n in tool_names if n]
     for n in names:
@@ -136,7 +162,13 @@ class StreamParser:
                     self._pending.append(self._tag_to_action(*m.groups()))
                     i = end + 1
                     continue
-                # 태그 형식이 아닌 대괄호: 글자로 취급하되 TTS용으로는 제거
+                # 태그 형식이 아닌 대괄호
+                raw = text[i:end + 1]
+                if REACT_LABEL_RE.match(raw) or FINAL_LABEL_RE.match(raw):
+                    out.append(raw)                          # '[action]' 같은 ReAct 라벨은 남겨 두어 그 문장이 생각으로 가게 한다
+                elif PLACEHOLDER_RE.fullmatch(raw):
+                    out.append(PLACEHOLDER_MARK)             # '[time]' 자리표시자: 표식을 남겨 그 문장을 말하지 않고 생각으로 돌린다
+                # 그 밖의 대괄호는 글자로 취급하되 TTS용으로는 제거(모델이 만든 가짜 동작 태그 [smile] 등)
                 i = end + 1
                 continue
             out.append(c); i += 1
@@ -169,6 +201,11 @@ class StreamParser:
         text = re.sub(r"\s+", " ", text).strip()
         if not text:
             return None
+        text = FINAL_LABEL_RE.sub("", text, count=1).strip() or text           # '(최종) ...' 은 라벨만 떼고 말한다
+        if not text:
+            return None
+        if has_placeholder(text):                              # 도구 결과를 받기 전에 지어낸 답('지금 시각은 [time] 입니다.'): 말하면 문장이 깨지므로 생각으로
+            return Segment(text=text.replace(PLACEHOLDER_MARK, "[…]"), kind="think")
         if looks_like_reasoning(text, self.tool_names):        # 모델이 [think:] 를 안 쓰고 평문으로 추론했다: 말하지 않고 생각 풍선으로 보낸다
             return Segment(text=text, kind="think")             # 이 문장에 붙을 동작은 다음 말 문장을 위해 남겨 둔다
         seg = Segment(text=text, actions=self._pending)

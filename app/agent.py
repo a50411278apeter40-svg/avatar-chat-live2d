@@ -25,6 +25,9 @@ from prompts import build_system_prompt
 from stream_parser import Segment, StreamParser, strip_tags
 
 DEFAULT_MODEL = MODEL
+FAKE_CALL_RETRIES = 2     # 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때, 교정 메시지를 넣어 같은 단계를 다시 요청하는 최대 횟수
+FAKE_CALL_NOTICE = ("방금 답에 도구 호출을 글자로 적었지만 실제 도구는 부르지 않았어요. 도구는 글로 쓰면 실행되지 않아요. "
+                    "필요한 도구를 반드시 실제 도구 호출 기능으로 부르고, 결과를 받은 뒤에 그 값으로 답하세요.")
 HOLD_LIMIT_S = 0.8        # 말 문장을 '도구를 부르는 응답인지' 알기 위해 잡아 두는 최대 시간(초). 한 번에 응답하는 서버는 그 안에 다 오고, 진짜 스트리밍이면 최대 이만큼만 늦어진다
 MAX_TOOL_ROUNDS = 40   # ReAct: 생각 -> 도구 -> 관찰을 이 횟수까지 이어 간다(화면 조작·조사·코딩은 수십 단계가 필요하다)
 REPEAT_LIMIT = 3       # 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지)
@@ -294,7 +297,10 @@ class AvatarAgent:
                 spoken_all.append(seg.text)
             on_segment(seg)
 
+        turn_count = {"think": 0, "say": 0}                 # 이번 서버 응답에서 나온 생각·말 문장 수('도구를 글로만 흉내 냈나' 판정에 쓴다)
+
         def emit(seg: Segment):
+            turn_count["think" if seg.kind == "think" else "say"] += 1
             # 말 문장은 응답이 끝나 '도구를 부르는 응답인지' 알 때까지 잡아 둔다. 도구를 부르면서 한 말은
             # 사용자에게 할 답이 아니라 '도구를 쓰겠다'는 추론이라(모델이 [think:] 를 안 쓰고 평문으로 쓰는 일이 있다) 생각 풍선으로 보낸다.
             # 생각 문장도 같은 줄에 순서대로 쌓아 풍선에서 읽는 순서가 뒤바뀌지 않게 한다.
@@ -329,12 +335,15 @@ class AvatarAgent:
             for a in carry:
                 self._parser.add_action(a)
 
+        fake_retries = 0                                   # 도구를 글로만 흉내 낸 응답을 교정해 다시 요청한 횟수
+        scratch: List[BaseMessage] = []                    # 모델에게만 보이는 임시 메시지(흉내 응답 + 교정 안내). 저장하지 않아 화면 기록에 사용자 말로 남지 않는다
         recent_calls: List[str] = []                       # 같은 호출 반복 감지
         hit_limit = True
 
         for _round in range(MAX_TOOL_ROUNDS + 1):
-            msgs = [self.system] + self.chat.for_model()
+            msgs = [self.system] + self.chat.for_model() + scratch      # scratch: 이번 단계에서만 쓰는 임시 교정 메시지(대화 기록에는 저장하지 않는다)
             stream_open[0] = False; hold_since[0] = 0.0
+            turn_count["think"] = 0; turn_count["say"] = 0
             final: Optional[AIMessageChunk] = None
             thought("wait_start", "")                       # 서버로 요청을 보냈다: 응답이 올 때까지 생각 풍선에 '생각중...'
             waiting = True
@@ -367,6 +376,23 @@ class AvatarAgent:
             calls = getattr(final, "tool_calls", None) or []
             for seg in self._parser.flush():              # 남은 글자도 문장으로 확정한 뒤 한꺼번에 판정한다
                 emit(seg)
+            # 도구를 실제로 부르지 않고 '(행동) calculator(1+1)' 처럼 글로만 흉내 냈나? (안전망이 생각으로 분류한 문장이 남아 있고 호출은 없다)
+            # 흉내: 도구 호출은 없고, 말(최종 답)은 하나도 없이 생각으로 분류된 글만 있다(정상 응답은 말 문장이 있다)
+            faked = (not calls) and turn_count["think"] > 0 and turn_count["say"] == 0
+            if faked and fake_retries < FAKE_CALL_RETRIES:
+                fake_retries += 1
+                release(True)                              # 그 글은 말하지 않고 생각 풍선에만 보인다
+                thought("note", "도구를 글로만 적어서 실제로 부르도록 다시 요청해요")
+                scratch.append(AIMessage(content=final.content, tool_calls=[]))
+                scratch.append(HumanMessage(content=FAKE_CALL_NOTICE))
+                continue                                   # 같은 단계를 다시 요청한다
+            if faked:                                      # 재시도를 다 썼는데도 계속 글로만 흉내 낸다: 사용자가 아무 답도 못 듣지 않게 한 문장 말한다
+                release(True)
+                say(Segment(text="죄송해요, 도구를 제대로 쓰지 못했어요. 다시 한 번 말씀해 주시겠어요?"))
+                self.chat.add(AIMessage(content="죄송해요, 도구를 제대로 쓰지 못했어요. 다시 한 번 말씀해 주시겠어요?", tool_calls=[]))
+                hit_limit = False
+                break
+            scratch.clear()                                # 정상 응답이 나왔으니 임시 교정 메시지는 버린다
             release(bool(calls))
             self.chat.add(AIMessage(content=final.content, tool_calls=calls))
             if not calls:

@@ -68,7 +68,7 @@ public class ThoughtCloudView extends View {
         fillPaint.setColor(0xFFF3F0FF);
         thinkPaint.setTextSize(13f * dp); thinkPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.ITALIC));
         textPaint.setTextSize(13f * dp);
-        padX = 26f * dp; padY = 22f * dp; tailW = 40f * dp; tailH = 38f * dp;
+        padX = 22f * dp; padY = 14f * dp; tailW = 40f * dp; tailH = 22f * dp;
         setVisibility(GONE);
     }
 

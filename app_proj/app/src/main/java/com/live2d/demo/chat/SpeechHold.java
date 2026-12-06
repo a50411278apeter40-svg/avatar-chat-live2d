@@ -26,17 +26,19 @@ public final class SpeechHold {
     private long since = 0;                 // 이번 응답의 첫 조각이 도착한 시각(ms)
     private boolean sinceSet = false;       // since 가 정해졌는가(시각 0 도 유효한 값이라 0 을 '없음' 표시로 쓰면 안 된다)
     private boolean streamOpen = false;     // true 면 상한을 넘겨 '진짜 스트리밍 응답' 으로 보고 더 보류하지 않는다
+    private int thinkCount = 0, sayCount = 0;   // 이번 서버 응답에서 나온 생각·말 문장 수('도구를 글로만 흉내 냈나' 판정에 쓴다)
 
     public SpeechHold(Sink sink) { this.sink = sink; }
 
     /** 새 서버 응답을 기다리기 시작한다(라운드마다). */
-    public synchronized void startRound() { held.clear(); since = 0; sinceSet = false; streamOpen = false; }
+    public synchronized void startRound() { held.clear(); since = 0; sinceSet = false; streamOpen = false; thinkCount = 0; sayCount = 0; }
 
     /** 첫 조각이 도착했다. 보류 상한은 이 시각부터 센다(문장이 확정된 때부터 세면 느린 서버에서 누적된다). */
     public synchronized void firstChunk(long nowMs) { if (!sinceSet) { since = nowMs; sinceSet = true; } }
 
     /** 파서가 확정한 문장 하나. */
     public synchronized void add(StreamParser.Segment s) {
+        if (s.think) thinkCount++; else sayCount++;
         if (s.think && held.isEmpty()) { sink.think(s.text); return; }       // 앞에 보류 중인 말이 없으면 [think:] 정식 생각은 바로 풍선으로
         if (streamOpen && !s.think) { sink.say(s); return; }                  // 상한을 넘긴 응답: 기다리지 않고 바로 말한다
         held.add(s);
@@ -62,6 +64,12 @@ public final class SpeechHold {
         }
         if (!carry.isEmpty()) sink.carryActions(carry);
     }
+
+    /**
+     * 이 응답이 '도구를 실제로 부르지 않고 글로만 흉내 낸' 응답인가: 도구 호출은 없고, 말(최종 답)은 하나도 없이 생각으로 분류된 글만 있다.
+     * (정상 응답은 말 문장이 있고, 정식 [think:] 만 쓰고 도구를 부르면 hasCalls 가 true 다.)
+     */
+    public synchronized boolean looksFaked(boolean hasCalls) { return !hasCalls && thinkCount > 0 && sayCount == 0; }
 
     public synchronized int heldCount() { return held.size(); }
 }

@@ -220,9 +220,11 @@ public class ChatController {
                             for (final StreamParser.Segment s : parser.feed(t)) hold.add(s);
                             hold.tick(System.currentTimeMillis(), false);          // 상한을 넘겼는데 도구 호출 조짐이 없으면 말로 풀어 지연을 제한한다
                         }
-                        @Override public void onTurnEnd(boolean hasCalls) {
+                        @Override public boolean onTurnEnd(boolean hasCalls) {
                             for (StreamParser.Segment sg : parser.flush()) hold.add(sg);      // 남은 글자도 문장으로 확정한 뒤 한꺼번에 판정한다
-                            hold.endRound(hasCalls);
+                            boolean faked = hold.looksFaked(hasCalls);                          // 도구를 글로만 흉내 낸 응답이면 루프가 교정 안내를 붙여 다시 요청한다
+                            hold.endRound(hasCalls || faked);                                   // 흉내 낸 글은 말하지 않고 생각 풍선에만 보낸다
+                            return faked;
                         }
                     }, new GeminiClient.ToolObserver() {
                         // 도구 사용은 말풍선이 아니라 생각 풍선(구름)에 한국어로 보여 준다
@@ -242,6 +244,7 @@ public class ChatController {
                     });
                     for (StreamParser.Segment s : parser.flush()) hold.add(s);
                     hold.endRound(false);                                          // 취소·오류 등으로 보류 중이던 문장이 남았다면 말로 내보낸다(말이 사라지지 않게)
+                    if (client.fakeGaveUp) for (final StreamParser.Segment s : new StreamParser().feedAll("죄송해요, 도구를 제대로 쓰지 못했어요. 다시 한 번 말씀해 주시겠어요?")) enqueueSay(s);   // 사용자가 아무 답도 못 듣지 않게
                 } catch (Exception e) {
                     hold.endRound(false);
                     err = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();

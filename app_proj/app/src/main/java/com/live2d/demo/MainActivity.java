@@ -188,7 +188,7 @@ public class MainActivity extends Activity {
         int maxW = sw - sideMargin * 2;
         thoughtView.setTailDown(true, cx - sideMargin);
         // 최대 높이를 먼저 계산해 뷰에 알린 뒤(넘치는 오래된 줄이 빠진다) 실제 크기를 잰다
-        int tailH = dp(38);
+        int tailH = dp(22);                                                                  // ThoughtCloudView 의 tailH 와 같아야 한다(다르면 꼬리가 얼굴을 덮거나 풍선이 어긋난다)
         com.live2d.demo.chat.HeadLayout.Phone probe = com.live2d.demo.chat.HeadLayout.phone(topY, eyeY, modelH, bubbleBottom, dp(8), tailH, dp(400));
         thoughtView.setMaxBodyHeight(probe.maxBodyH);
         thoughtView.measure(View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST), View.MeasureSpec.UNSPECIFIED);

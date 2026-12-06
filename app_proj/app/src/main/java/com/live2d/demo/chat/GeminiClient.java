@@ -26,8 +26,14 @@ public class GeminiClient {
         /** 서버로 새 요청을 보내기 직전(라운드마다). */
         void onTurnStart();
         /** 서버 응답 하나가 끝났다. hasCalls 이면 이 응답은 도구를 부르는 응답이다(그 본문은 사용자에게 할 말이 아니라 추론). */
-        void onTurnEnd(boolean hasCalls);
+        /** 반환값 true 면 이 응답은 도구를 글로만 흉내 낸 것이니 교정 안내를 붙여 같은 단계를 다시 요청한다(최대 FAKE_CALL_RETRIES 번). */
+        boolean onTurnEnd(boolean hasCalls);
     }
+
+    /** 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때 같은 단계를 다시 요청하는 최대 횟수. */
+    public static final int FAKE_CALL_RETRIES = 2;
+    public static final String FAKE_CALL_NOTICE = "방금 답에 도구 호출을 글자로 적었지만 실제 도구는 부르지 않았어요. 도구는 글로 쓰면 실행되지 않아요. "
+            + "필요한 도구를 반드시 실제 도구 호출 기능으로 부르고, 결과를 받은 뒤에 그 값으로 답하세요.";
 
     public static class Message {
         public final String role;           // "user" | "model"
@@ -365,12 +371,18 @@ public class GeminiClient {
      * 도구 호출 루프: 모델이 함수를 부르면 실행해서 결과를 돌려주고, 최종 텍스트가 나올 때까지 반복(최대 maxRounds).
      * history 는 호출 도중 새로 생긴 모델/함수응답 메시지가 추가된 채로 남는다(호출자가 저장).
      */
+    /** 마지막 runWithTools 가 '도구를 글로만 흉내 내는 응답'을 재시도로도 고치지 못해 포기했는가. */
+    public volatile boolean fakeGaveUp = false;
+
     public String runWithTools(String systemPrompt, List<Message> history, List<Tool> tools, int maxRounds,
                                Listener l, ToolObserver obs) throws IOException {
         StringBuilder all = new StringBuilder();
         java.util.Map<String, Tool> byName = new java.util.HashMap<>();
         for (Tool t : tools) byName.put(t.name(), t);
         java.util.List<String> recent = new java.util.ArrayList<>();        // 같은 호출 반복 감지
+        java.util.List<Message> scratch = new java.util.ArrayList<>();      // 모델에게만 보이는 임시 교정 메시지(저장하지 않는다)
+        int fakeRetries = 0;
+        fakeGaveUp = false;
         for (int round = 0; round < maxRounds; round++) {
             // 서버 응답을 기다리는 동안 '생각중...': 요청을 보내기 직전에 켜고, 첫 글자가 오거나(오류·취소 포함) 끝나면 반드시 끈다
             final boolean[] waitOn = {false};
@@ -383,13 +395,26 @@ public class GeminiClient {
                     if (inner != null) inner.onToken(t);
                 }
                 @Override public void onTurnStart() { }
-                @Override public void onTurnEnd(boolean hasCalls) { }
+                @Override public boolean onTurnEnd(boolean hasCalls) { return false; }
             };
             if (inner != null) inner.onTurnStart();
             Turn turn;
-            try { turn = streamTurn(systemPrompt, history, tools, wrapped); }
+            List<Message> sendHist = scratch.isEmpty() ? history : new java.util.ArrayList<Message>(history);
+            if (!scratch.isEmpty()) sendHist.addAll(scratch);
+            try { turn = streamTurn(systemPrompt, sendHist, tools, wrapped); }
             finally { if (waitOn[0] && obs != null) { obs.onWait(false); waitOn[0] = false; } }
-            if (inner != null) inner.onTurnEnd(!turn.calls.isEmpty());        // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보낸다
+            boolean faked = inner != null && inner.onTurnEnd(!turn.calls.isEmpty());   // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보내고, 글로만 흉내 낸 응답인지 알려 준다
+            if (faked && turn.calls.isEmpty() && fakeRetries < FAKE_CALL_RETRIES) {
+                fakeRetries++;
+                if (obs != null) obs.onNote("도구를 글로만 적어서 실제로 부르도록 다시 요청해요");
+                // 흉내 낸 응답과 교정 안내는 모델에게만 보이는 임시 메시지다: 이번 요청에만 쓰고 저장된 대화(history)에는 남기지 않는다
+                scratch.add(new Message("model", turn.text));
+                scratch.add(new Message("user", FAKE_CALL_NOTICE));
+                round--;                                                       // 같은 단계를 다시 요청(라운드를 소모하지 않는다)
+                continue;
+            }
+            if (faked && turn.calls.isEmpty()) { fakeGaveUp = true; return all.toString(); }        // 재시도를 다 썼다: 컨트롤러가 사용자에게 안내한다
+            scratch.clear();                                                   // 정상 응답이 나왔으니 임시 교정 메시지는 버린다
             all.append(turn.text);
             if (turn.calls.isEmpty()) return all.toString();
             // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가

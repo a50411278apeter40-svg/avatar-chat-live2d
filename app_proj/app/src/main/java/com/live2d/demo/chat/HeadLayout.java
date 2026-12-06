@@ -77,7 +77,7 @@ public final class HeadLayout {
     }
 
     /** 풍선 아래 끝이 머리끝 아래로 내려와도 되는 최대 거리(px 가 아니라 모델 높이 대비 비율). 머리카락·이마까지만 가리고 눈(0.42)은 남긴다. */
-    public static final float FACE_CLEARANCE = 0.06f;
+    public static final float FACE_CLEARANCE = 0.08f;          // 머리끝~이마는 모델 높이의 약 9.5%(폰 실측). 그 안에서 풍선이 끝난다
 
     /**
      * @param headTopY    머리끝의 화면 y(px)
@@ -88,11 +88,12 @@ public final class HeadLayout {
      * @param bodyH       풍선 몸통이 원하는 높이(px)
      */
     public static Phone phone(float headTopY, float eyeY, float modelH, float bubbleBottomY, int minTop, int tailH, int bodyH) {
-        float limitBottom = headTopY + modelH * FACE_CLEARANCE + tailH;          // 꼬리까지 포함한 풍선 아래 끝의 한계
+        // 꼬리 끝(= 풍선 전체의 아래 끝)이 머리끝에서 FACE_CLEARANCE 만큼만 내려오게 한다. 꼬리를 한계 '밖'에 더하면 꼬리가 얼굴 위를 덮는다(실제 폰 측정으로 확인한 버그).
+        float limitBottom = headTopY + modelH * FACE_CLEARANCE;                  // 꼬리까지 포함한 풍선 아래 끝의 한계
         int areaTop = Math.round(Math.max(minTop, bubbleBottomY + 8));
-        int maxBody = Math.max(0, Math.round(limitBottom - tailH - areaTop));
+        int maxBody = Math.max(0, Math.round(limitBottom - tailH - areaTop));    // 몸통이 쓸 수 있는 높이
         int usedBody = Math.min(bodyH, maxBody);
-        // 풍선 몸통의 아래 끝을 한계에 붙여, 줄이 적을 땐 머리 가까이·줄이 많으면 위로 자란다
+        // 풍선 몸통의 아래 끝을 (한계 - 꼬리)에 붙여, 줄이 적을 땐 머리 가까이·줄이 많으면 위로 자란다
         int top = Math.round(limitBottom - tailH - usedBody);
         top = Math.max(areaTop, top);
         return new Phone(top, maxBody, Math.round(eyeY));
