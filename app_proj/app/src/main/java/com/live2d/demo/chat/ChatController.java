@@ -236,6 +236,7 @@ public class ChatController {
                             thought(sum.startsWith("⚠") ? "warn" : "observe", sum.startsWith("⚠ ") ? sum.substring(2) : sum);
                         }
                         @Override public void onWait(boolean waiting) { thought(waiting ? "wait_start" : "wait_end", ""); }
+                        @Override public void onReasoning(String text) { thought("think", text); }       // 서버가 분리해 준 추론도 생각 풍선에 보인다
                         @Override public void onNote(final String message) {
                             thought("note", message);
                             if (message.endsWith("여기서 마무리해요")) {
@@ -246,6 +247,7 @@ public class ChatController {
                     });
                     for (StreamParser.Segment s : parser.flush()) hold.add(s);
                     hold.endRound(false);                                          // 취소·오류 등으로 보류 중이던 문장이 남았다면 말로 내보낸다(말이 사라지지 않게)
+                    if (client.stoppedNotice != null) for (final StreamParser.Segment s : new StreamParser().feedAll(client.stoppedNotice)) enqueueSay(s);   // 도구가 계속 깨져 중간에 끝냈다: 사용자가 빈 화면만 보지 않게 한 문장 말한다
                     if (client.fakeGaveUp) for (final StreamParser.Segment s : new StreamParser().feedAll("도구를 쓰려다 실행하지 못했어요. 한 번 더 말씀해 주시겠어요?")) enqueueSay(s);   // 사용자가 아무 답도 못 듣지 않게
                 } catch (Exception e) {
                     hold.endRound(false);

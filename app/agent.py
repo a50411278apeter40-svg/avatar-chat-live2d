@@ -27,6 +27,8 @@ from stream_parser import tool_named_in, Segment, StreamParser, strip_tags, requ
 from tool_select import select_tool_names, recent_tool_names, is_followup
 
 DEFAULT_MODEL = MODEL
+MAX_TOKENS = 2048          # 서버로 보내는 최대 생성 토큰 수(안드로이드 GeminiClient.MAX_TOKENS 와 같다)
+BROKEN_LIMIT = 2           # 응답이 토큰 한도로 끊겨 도구 호출이 믿을 수 없는 상태가 이만큼 연속되면 더 부르지 않고 끝낸다
 FAKE_CALL_RETRIES = 0     # 사용자 지시: 생각만 하고 도구를 호출하지 않았다고 해서 자동으로 다시 요청하지 않는다(0=끔). 말 없이 생각만 있으면 한 문장만 말하고 끝낸다
 FAKE_CALL_NOTICE = ("방금 답에 도구 호출을 글자로 적었지만 실제 도구는 부르지 않았어요. 도구는 글로 쓰면 실행되지 않아요. "
                     "필요한 도구를 반드시 실제 도구 호출 기능으로 부르고, 결과를 받은 뒤에 그 값으로 답하세요.")
@@ -36,6 +38,74 @@ PLAN_ONLY_NOTICE = ("방금 답은 도구를 쓰겠다는 계획만 말하고 �
 HOLD_LIMIT_S = 0.8        # 말 문장을 '도구를 부르는 응답인지' 알기 위해 잡아 두는 최대 시간(초). 한 번에 응답하는 서버는 그 안에 다 오고, 진짜 스트리밍이면 최대 이만큼만 늦어진다
 MAX_TOOL_ROUNDS = 40   # ReAct: 생각 -> 도구 -> 관찰을 이 횟수까지 이어 간다(화면 조작·조사·코딩은 수십 단계가 필요하다)
 REPEAT_LIMIT = 3       # 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지)
+
+
+def _keep_reasoning_content():
+    """langchain-openai 는 서버가 분리해 준 delta.reasoning_content(추론)를 버린다. 그 값을 AIMessageChunk.additional_kwargs 로 옮겨 생각 풍선에 보이게 한다.
+    라이브러리 내부 함수를 감싸는 것이라 버전이 바뀌어 구조가 달라지면 조용히 포기한다(앱은 계속 동작, 추론만 안 보임)."""
+    try:
+        from langchain_openai.chat_models import base as _b
+        orig = _b._convert_delta_to_message_chunk
+        if getattr(orig, "_keeps_reasoning", False):
+            return
+        def wrapped(_dict, default_class):
+            chunk = orig(_dict, default_class)
+            try:
+                rc = _dict.get("reasoning_content")
+                if rc and isinstance(chunk, AIMessageChunk):
+                    chunk.additional_kwargs["reasoning_content"] = rc
+            except Exception:
+                pass
+            return chunk
+        wrapped._keeps_reasoning = True
+        _b._convert_delta_to_message_chunk = wrapped
+    except Exception:
+        pass
+
+
+_keep_reasoning_content()
+
+
+def _unwrap_input_arg(tool, args: dict) -> dict:
+    """서버(normalize_arguments)는 모델이 JSON 이 아닌 평문을 인자로 쓰면 {"input": "<원문>"} 으로 감싼다.
+    도구가 'input' 인자를 모르면 그 값을 도구의 첫 필수 인자(없으면 첫 글자 인자)로 옮긴다. 이미 알맞게 채워졌으면 건드리지 않는다."""
+    try:
+        if not isinstance(args, dict) or set(args.keys()) != {"input"} or tool is None:
+            return args
+        schema = tool.args if isinstance(getattr(tool, "args", None), dict) else {}
+        if "input" in schema:
+            return args
+        target = None
+        full = getattr(tool, "get_input_jsonschema", None)
+        req = []
+        if callable(full):
+            try:
+                req = list(full().get("required", []) or [])
+            except Exception:
+                req = []
+        if req:
+            target = req[0]
+        else:
+            for k, v in schema.items():
+                if isinstance(v, dict) and v.get("type") == "string":
+                    target = k
+                    break
+        if not target:
+            return args
+        if schema.get(target, {}).get("type", "string") != "string":
+            return args
+        return {target: str(args["input"])}
+    except Exception:
+        return args
+
+
+def _call_label(name: str, args: dict) -> str:
+    """'도구이름 에 인자=값' 한 줄 요약(괄호 없음, 긴 값은 줄임). 서버가 tool_call_id 를 모델에 넘기지 않아 결과가 어느 호출의 것인지 표시하는 데 쓴다."""
+    parts = []
+    for k, v in (args or {}).items():
+        t = str(v).replace("\n", " ")
+        parts.append(f"{k}={t[:40] + '…' if len(t) > 40 else t}")
+    return name + (" 에 " + ", ".join(parts) if parts else "")
 
 
 def _text_of(chunk: AIMessageChunk) -> str:
@@ -141,6 +211,7 @@ class AvatarAgent:
             max_retries=MAX_RETRIES, timeout=TIMEOUT, streaming=streaming,
             # 이 서버는 reasoning_effort 를 읽지 않고 chat_template_kwargs.enable_thinking(기본 켜짐)을 읽는다. 대화용이라 끈다(첫 글자가 빨라진다).
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            max_tokens=MAX_TOKENS,         # 서버 기본 1024 는 긴 도구 인자가 중간에 끊긴다. 너무 크면 서버의 GPU 시간 한도에 걸릴 수 있어 중간값
         )
 
     # 도구가 호출되면 같은 큐(다음 문장 시작 시점)에 합류시킨다
@@ -364,6 +435,7 @@ class AvatarAgent:
         tool_used = [False]                                # 이번 질문에서 도구가 실제로 실행됐는가(그 뒤엔 강제하지 않는다)
         send_all = [False]                                 # True 면 이번 질문의 남은 요청은 전체 도구를 보낸다(골라 보낸 목록에 없는 도구를 모델이 불렀을 때)
         retry_force = [None]                               # 재요청 때 강제할 도구 이름 또는 "required"
+        broken_streak = 0                                  # 응답이 토큰 한도로 끊긴 채 도구를 부른 연속 횟수
         fake_retries = 0                                   # 도구를 글로만 흉내 낸 응답을 교정해 다시 요청한 횟수
         scratch: List[BaseMessage] = []                    # 모델에게만 보이는 임시 메시지(흉내 응답 + 교정 안내). 저장하지 않아 화면 기록에 사용자 말로 남지 않는다
         recent_calls: List[str] = []                       # 같은 호출 반복 감지
@@ -411,7 +483,16 @@ class AvatarAgent:
                 break
 
             calls = getattr(final, "tool_calls", None) or []
-            if calls and sent and not send_all[0] and any(c.get("name") not in sent for c in calls):
+            rc = (getattr(final, "additional_kwargs", None) or {}).get("reasoning_content")
+            if isinstance(rc, str) and rc.strip():
+                thought("think", rc.strip())               # 서버가 정제해 준 추론을 버리지 않고 생각 풍선에 보인다
+            finish = (getattr(final, "response_metadata", None) or {}).get("finish_reason")
+            truncated = (finish == "length")               # 토큰 한도로 응답이 끊겼다: 이 응답의 도구 호출 인자는 믿을 수 없다(LangChain 이 잘린 JSON 을 그럴듯하게 보정해 돌려준다)
+            if calls and truncated:
+                broken_streak += 1
+            else:
+                broken_streak = 0
+            if SELECT_TOOLS and calls and sent and not send_all[0] and any(c.get("name") not in sent for c in calls):      # 선별을 끄면 보낸 목록이 곧 전체라 '목록 밖' 판정이 없다(없는 도구를 지어 부른 것일 뿐이라 같은 요청을 또 보내지 않는다)
                 send_all[0] = True                           # 모델이 골라 보낸 목록에 없는 도구를 불렀다: 필요한 도구가 빠졌던 것이니 전체 도구로 다시 요청한다
                 held.clear(); turn_count["think"] = 0; turn_count["say"] = 0
                 thought("note", "필요한 도구가 빠져 있어서 전체 도구로 다시 요청해요")
@@ -480,13 +561,19 @@ class AvatarAgent:
                 sig = name + "|" + repr(sorted(args.items()))
                 recent_calls.append(sig)
                 tool = self._tool_map.get(name)
-                if recent_calls[-REPEAT_LIMIT:] == [sig] * REPEAT_LIMIT and len(recent_calls) >= REPEAT_LIMIT:
+                if tool is not None and not truncated:
+                    args = _unwrap_input_arg(tool, args)       # 서버가 평문 인자를 {"input": "..."} 로 감싼 경우 실제 인자 이름으로 푼다
+                if truncated:
+                    # 응답이 끊겨 인자가 잘렸다(LangChain 이 보정한 값일 수 있다): 잘린 내용으로 실행하면 파일이 잘린 채 쓰이는 등 해로우니 실행하지 않고 모델에게 알린다
+                    res = (f"오류: 도구 '{name}' 호출의 인자가 중간에 끊겨서 실행하지 않았어요. 인자를 짧게 줄여서 같은 도구를 다시 부르세요(긴 내용은 여러 번에 나눠서).")
+                    thought("note", f"응답이 중간에 끊겨 '{name}' 을(를) 실행하지 않았어요")
+                elif recent_calls[-REPEAT_LIMIT:] == [sig] * REPEAT_LIMIT and len(recent_calls) >= REPEAT_LIMIT:
                     res = (f"경고: 같은 도구({name})를 같은 인자로 {REPEAT_LIMIT}번 연속 불렀어요. 같은 결과만 나와요. "
                            "다른 도구나 다른 인자로 바꿔서 시도하거나, 지금까지 알아낸 것으로 사용자에게 답하세요.")
                     thought("note", "같은 방법이 반복돼서 다른 방법을 찾아요")
                 else:
                     try:
-                        res = tool.invoke(args) if tool else f"알 수 없는 도구 {name}"
+                        res = tool.invoke(args) if tool else (f"오류: '{name}' 라는 도구는 없어요. 사용할 수 있는 도구: " + ", ".join(self._tool_map.keys()) + ". 이 중에서 알맞은 것을 골라 다시 부르세요.")
                     except Exception as e:  # 잘못된 인자 등은 모델에게 알려주어 스스로 고치게 한다
                         res = f"도구 오류: {e}"
                 # 화면 조작 도구는 [텍스트, 이미지] 리스트를 돌려준다 -> Gemini 가 화면을 볼 수 있게 그대로 전달
@@ -495,6 +582,14 @@ class AvatarAgent:
                 tool_used[0] = True                                # 도구가 실행됐다: 다음 단계부터는 tool_choice 강제를 풀고 모델이 고르게 한다
                 self.chat.add(ToolMessage(content=content, tool_call_id=call["id"], name=name))
                 self._trim_old_images()
+            if broken_streak >= BROKEN_LIMIT:
+                # 응답이 두 번 연속 중간에 끊겼다: 같은 길이를 또 요구하면 또 끊기므로 40번 반복하지 않고 사용자에게 알리고 끝낸다
+                thought("note", "응답이 두 번 연속 끊겨서 여기서 멈춰요")
+                msg = "응답이 길어서 중간에 끊겨 도구를 실행하지 못했어요. 내용을 더 짧게 나눠서 다시 말씀해 주시겠어요?"
+                say(Segment(text=msg))
+                self.chat.add(AIMessage(content=msg, tool_calls=[]))
+                hit_limit = False
+                break
         if hit_limit and not self._cancel.is_set():
             thought("note", f"도구를 {MAX_TOOL_ROUNDS}번 써서 여기서 마무리해요")
             say(Segment(text="여기까지 알아본 내용을 정리해서 말씀드릴게요. 더 필요하면 이어서 말씀해 주세요."))   # 도구 호출이 아닌 마무리 멘트라 바로 말한다

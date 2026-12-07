@@ -31,10 +31,53 @@ public class GeminiClient {
     }
 
     /** 모델이 도구를 실제로 부르지 않고 글로만 흉내 냈을 때 같은 단계를 다시 요청하는 최대 횟수. */
+    /** 서버로 보내는 최대 생성 토큰 수. */
+    public static final int MAX_TOKENS = 2048;     // 서버 기본 1024 는 긴 도구 인자가 끊기고, 너무 크면 서버의 GPU 시간 한도(@spaces.GPU 기본값)에 걸릴 수 있어 중간값
     public static final int FAKE_CALL_RETRIES = 0;     // 사용자 지시: 생각만 하고 도구를 안 불렀다고 자동으로 다시 요청하지 않는다(0=끔)
     /** 도구를 부르겠다고 생각만 하고 실제로는 부르지 않은 경우의 안내(글로 도구 모양을 적은 것이 아니라 '~해야겠어요' 같은 계획만 말했다). */
     public static final String PLAN_ONLY_NOTICE = "방금 답은 도구를 쓰겠다는 계획만 말하고 실제로 부르지는 않았어요. 설명 없이 지금 바로 필요한 도구를 실제 도구 호출 기능으로 부르세요. "
             + "결과를 받은 뒤에 그 값으로 답하세요.";
+
+    /** '도구이름 인자 값, ...' 한 줄 요약(긴 값은 줄인다, 괄호 없음). 결과가 어느 호출의 것인지 표시하는 데 쓴다. */
+    static String callSummary(String name, JSONObject args) {
+        StringBuilder sb = new StringBuilder(name);
+        boolean first = true;
+        for (java.util.Iterator<String> it = args.keys(); it.hasNext(); ) {
+            String k = it.next();
+            String v = String.valueOf(args.opt(k));
+            if (v.length() > 40) v = v.substring(0, 40) + "…";
+            sb.append(first ? " 에 " : ", ").append(k).append("=").append(v.replace("\n", " "));
+            first = false;
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 서버(normalize_arguments)는 모델이 JSON 이 아닌 평문을 인자로 쓰면 {"input": "<원문>"} 으로 감싼다.
+     * 도구가 'input' 을 모르면(필수 인자도 못 채운 상태) 그 값을 도구의 첫 필수 인자(없으면 첫 글자 인자)로 옮겨 실행되게 한다.
+     * 도구가 원래 input 인자를 가졌거나, 필수 인자가 이미 채워져 있으면 건드리지 않는다.
+     */
+    static JSONObject unwrapInputArg(Tool t, JSONObject args) {
+        try {
+            if (args == null || args.length() != 1 || !args.has("input")) return args;
+            JSONObject schema = t.parameters();
+            JSONObject props = schema == null ? null : schema.optJSONObject("properties");
+            if (props != null && props.has("input")) return args;
+            String target = null;
+            JSONArray req = schema == null ? null : schema.optJSONArray("required");
+            if (req != null && req.length() > 0) target = req.optString(0);
+            if ((target == null || target.isEmpty()) && props != null) {
+                for (java.util.Iterator<String> it = props.keys(); it.hasNext(); ) {
+                    String k = it.next(); JSONObject pk = props.optJSONObject(k);
+                    if (pk != null && "string".equals(pk.optString("type"))) { target = k; break; }
+                }
+            }
+            if (target == null || target.isEmpty()) return args;
+            JSONObject propT = props == null ? null : props.optJSONObject(target);
+            if (propT != null && !"string".equals(propT.optString("type", "string"))) return args;     // 글자 인자가 아니면 옮기지 않는다
+            return new JSONObject().put(target, args.optString("input"));
+        } catch (Exception e) { return args; }
+    }
 
     /** 글에서 부르려던 도구 이름(가장 먼저 나온 것, 같은 위치면 긴 이름). 영문 식별자 경계에서만 맞는 것으로 본다. 없으면 null. 파이썬 stream_parser.tool_named_in 과 같다. */
     public static String toolNamedIn(String text, java.util.Collection<String> names) {
@@ -71,6 +114,9 @@ public class GeminiClient {
     public static class Turn {
         public final String text;                 // 모델이 말한 글(태그 포함)
         public final JSONArray modelParts;        // 모델 응답의 파트 원본(함수 호출이 있으면 그대로 다음 요청에 넣는다)
+        public String reasoning = "";             // 서버가 분리해 준 추론(delta.reasoning_content). 생각 풍선에 보인다
+        public String finishReason = "";          // 서버가 알려 준 종료 사유(stop / tool_calls / length)
+        public final java.util.Set<String> brokenCallIds = new java.util.HashSet<>();   // 인자 JSON 이 깨져(잘림 등) 실행하면 안 되는 호출 id
         public final java.util.List<JSONObject> calls = new java.util.ArrayList<>();   // {name,args,id}
         Turn(String text, JSONArray parts) { this.text = text; this.modelParts = parts; }
     }
@@ -110,6 +156,8 @@ public class GeminiClient {
         body.put("temperature", temperature);
         // 이 서버는 reasoning_effort 를 읽지 않고 chat_template_kwargs.enable_thinking(기본 켜짐)을 읽는다. 대화용이라 끈다(첫 글자가 빨라진다).
         body.put("chat_template_kwargs", new JSONObject().put("enable_thinking", false));
+        // 서버는 max_tokens 를 안 보내면 기본 1024 토큰에서 응답을 끊는다. 긴 도구 인자(파일 쓰기·코드)나 긴 답이 중간에 잘려 깨진 도구 호출이 되므로 넉넉히 보낸다.
+        body.put("max_tokens", MAX_TOKENS);
         body.put("messages", toOpenAiMessages(systemPrompt, history));
         if (tools != null && !tools.isEmpty()) {
             JSONArray arr = new JSONArray();
@@ -207,6 +255,7 @@ public class GeminiClient {
         JSONArray out = new JSONArray();
         out.put(new JSONObject().put("role", "system").put("content", systemPrompt));
         java.util.ArrayDeque<String> pendingIds = new java.util.ArrayDeque<>();   // 아직 결과를 받지 못한 호출 id(순서대로)
+        java.util.Map<String, String> callLabel = new java.util.HashMap<>();       // 호출 id → '도구이름(인자 요약)': 서버가 tool_call_id 를 버려서 결과가 어느 호출의 것인지 모델이 알 수 없다
         int seq = 0;
         for (Message m : history) {
             JSONArray parts = m.rawParts != null ? m.rawParts : new JSONArray().put(new JSONObject().put("text", m.text));
@@ -223,6 +272,7 @@ public class GeminiClient {
                     if (id.isEmpty()) id = "call_" + (++seq) + "_" + fc.optString("name");
                     pendingIds.add(id);
                     JSONObject args = fc.optJSONObject("args"); if (args == null) args = new JSONObject();
+                    callLabel.put(id, callSummary(fc.optString("name"), args));
                     calls.put(new JSONObject().put("id", id).put("type", "function")
                             .put("function", new JSONObject().put("name", fc.optString("name")).put("arguments", args.toString())));
                 } else if (p.has("functionResponse")) {
@@ -232,6 +282,11 @@ public class GeminiClient {
                     else pendingIds.remove(id);
                     JSONObject resp = fr.optJSONObject("response");
                     String result = resp == null ? "" : (resp.has("result") ? resp.optString("result") : resp.optString("error", resp.toString()));
+                    String label = callLabel.get(id);
+                    if (label == null) label = fr.optString("name", "");
+                    // 서버는 tool_call_id·name 을 모델에 넘기지 않는다. 도구를 동시에 여러 개(또는 같은 도구를 인자만 바꿔) 부르면 결과가 어느 호출의 것인지 순서로만 짐작하게 되므로 결과 앞에 호출을 적는다.
+                    // 모델이 그대로 따라 말해도 도구 호출 글('이름(...)')이나 대괄호 글로 오인되지 않게, 괄호·대괄호 없는 평문 한 줄로 쓴다.
+                    if (label != null && !label.isEmpty()) result = "다음은 " + label + " 를 넣어 실행한 결과예요.\n" + result;
                     out.put(new JSONObject().put("role", "tool").put("tool_call_id", id).put("content", result));
                 } else if (p.has("inlineData")) {
                     JSONObject d = p.getJSONObject("inlineData");
@@ -390,6 +445,8 @@ public class GeminiClient {
             if (code != 200) throw new IOException(friendlyError(code, readAll(c.getErrorStream())));
 
             StringBuilder text = new StringBuilder();
+            StringBuilder reasoning = new StringBuilder();
+            String[] finish = {""};
             CallAcc acc = new CallAcc();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -404,8 +461,12 @@ public class GeminiClient {
                     if (err != null) throw new IOException(friendlyError(500, o.toString()));
                     JSONArray choices = o.optJSONArray("choices");
                     if (choices == null || choices.length() == 0) continue;
+                    String fr = choices.getJSONObject(0).optString("finish_reason", "");
+                    if (!fr.isEmpty() && !"null".equals(fr)) finish[0] = fr;
                     JSONObject delta = choices.getJSONObject(0).optJSONObject("delta");
                     if (delta == null) continue;
+                    String rc = delta.optString("reasoning_content", "");
+                    if (!rc.isEmpty()) reasoning.append(rc);
                     String t = delta.optString("content", "");
                     if (!t.isEmpty()) { text.append(t); if (l != null) l.onToken(t); }
                     JSONArray tcs = delta.optJSONArray("tool_calls");
@@ -420,18 +481,25 @@ public class GeminiClient {
                 if (text.length() > 0) parts.put(new JSONObject().put("text", text.toString()));
                 int n = 0;
                 java.util.List<JSONObject> calls = new java.util.ArrayList<>();
+                java.util.Set<String> broken = new java.util.HashSet<>();
                 for (String[] slot : acc.byIndex.values()) {
                     if (slot[1].isEmpty()) continue;
                     JSONObject args;
+                    boolean bad = false;
                     try { args = slot[2].trim().isEmpty() ? new JSONObject() : new JSONObject(slot[2]); }
-                    catch (JSONException e) { args = new JSONObject(); }
+                    catch (JSONException e) { args = new JSONObject(); bad = true; }     // 빈 인자로 속여 실행하지 않는다: 호출 쪽이 모델에게 '인자가 깨졌다'고 알린다
                     String id = slot[0].isEmpty() ? "call_" + (++n) + "_" + slot[1] : slot[0];
+                    if (bad) broken.add(id);
                     JSONObject fc = new JSONObject().put("name", slot[1]).put("args", args).put("id", id);
                     parts.put(new JSONObject().put("functionCall", fc));
                     calls.add(fc);
                 }
                 Turn turn = new Turn(text.toString(), parts);
                 turn.calls.addAll(calls);
+                turn.reasoning = reasoning.toString();
+                turn.finishReason = finish[0];
+                turn.brokenCallIds.addAll(broken);
+                if ("length".equals(finish[0])) for (JSONObject fc : calls) turn.brokenCallIds.add(fc.optString("id"));   // 토큰 한도로 끊긴 응답의 호출은 믿을 수 없다
                 return turn;
             } catch (JSONException e) { throw new IOException("응답 정리 실패: " + e.getMessage()); }
         } catch (java.net.UnknownHostException | java.net.ConnectException e) {
@@ -474,6 +542,9 @@ public class GeminiClient {
      */
     /** 마지막 runWithTools 가 '도구를 글로만 흉내 내는 응답'을 재시도로도 고치지 못해 포기했는가. */
     public volatile boolean fakeGaveUp = false;
+    /** 도구 호출이 계속 깨지거나 같은 호출만 반복해 루프를 중간에 끝냈을 때의 사용자 안내 문장(없으면 null). 컨트롤러가 말한다. */
+    public volatile String stoppedNotice = null;
+    static final int BROKEN_LIMIT = 2;      // 인자가 깨진(끊긴) 호출이 이만큼 연속되면 더 부르지 않고 끝낸다
 
     public String runWithTools(String systemPrompt, List<Message> history, List<Tool> tools, int maxRounds,
                                Listener l, ToolObserver obs) throws IOException {
@@ -492,7 +563,8 @@ public class GeminiClient {
         boolean toolUsed = false, sendAll = false;
         // '다시 해 봐'·'계속' 같은 후속 질문은 키워드가 없어 핵심 도구만 가는데, 직전에 쓰던 도구가 사라지면 모델이 호출 형식으로 못 내고 글로만 쓴다: 직전 도구를 함께 보낸다.
         final java.util.List<String> followTools = ToolSelect.isFollowup(question) ? recentToolNames(history, 3) : new java.util.ArrayList<String>();
-        fakeGaveUp = false;
+        fakeGaveUp = false; stoppedNotice = null;
+        int brokenStreak = 0;
         for (int round = 0; round < maxRounds; round++) {
             // 서버 응답을 기다리는 동안 '생각중...': 요청을 보내기 직전에 켜고, 첫 글자가 오거나(오류·취소 포함) 끝나면 반드시 끈다
             final boolean[] waitOn = {false};
@@ -524,7 +596,7 @@ public class GeminiClient {
             if (!scratch.isEmpty()) sendHist.addAll(scratch);
             try { turn = streamTurn(systemPrompt, sendHist, sendTools, wrapped); }
             finally { if (waitOn[0] && obs != null) { obs.onWait(false); waitOn[0] = false; } }
-            if (!sendAll && !turn.calls.isEmpty()) {
+            if (SELECT_TOOLS && !sendAll && !turn.calls.isEmpty()) {      // 선별을 끄면 보낸 목록이 곧 전체라 '목록 밖' 판정이 없다(켜 있을 때만)
                 boolean outside = false;
                 for (JSONObject c : turn.calls) if (!sentNames.contains(c.optString("name"))) outside = true;
                 if (outside) {                                                  // 골라 보낸 목록에 없는 도구를 불렀다: 필요한 도구가 빠졌던 것이니 전체 도구로 다시 요청한다
@@ -535,6 +607,7 @@ public class GeminiClient {
                     continue;
                 }
             }
+            if (obs != null && turn.reasoning != null && !turn.reasoning.trim().isEmpty()) obs.onReasoning(turn.reasoning.trim());   // 서버가 정제해 준 추론을 버리지 않고 생각 풍선에 보인다
             boolean faked = inner != null && inner.onTurnEnd(!turn.calls.isEmpty());   // 도구 호출 여부가 확정됐다: 컨트롤러가 보류한 말을 말/생각으로 나눠 내보내고, 글로만 흉내 낸 응답인지 알려 준다
             // [사용자 지시] 생각만 하고 도구를 안 불렀다고 자동 재요청하지 않는다. FAKE_CALL_RETRIES 는 0 으로 두고 올리지 말 것(아래 블록은 꺼져 있다).
             if (faked && turn.calls.isEmpty() && fakeRetries < FAKE_CALL_RETRIES) {
@@ -580,6 +653,7 @@ public class GeminiClient {
             if (turn.calls.isEmpty()) return all.toString();
             // 모델 파트 원본(함수 호출 + 서명)을 그대로 대화에 추가
             history.add(new Message("model", turn.modelParts));
+            if (!turn.brokenCallIds.isEmpty()) brokenStreak++; else brokenStreak = 0;
             JSONArray responses = new JSONArray();
             // 한 번에 여러 도구를 동시에 부를 수 있다. 모두 실행한 결과를 한꺼번에 돌려주고, 모델이 보고 또 부를 수 있다(연속 호출).
             if (turn.calls.size() > 1 && obs != null) obs.onNote("도구 " + turn.calls.size() + "개를 한꺼번에 써요");
@@ -594,13 +668,19 @@ public class GeminiClient {
                 toolUsed = true;                                                // 도구가 실행됐다: 다음 단계부터는 전체 도구를 보내 연쇄 호출이 막히지 않게 한다
                 retryForce = null;                                              // 재요청 강제도 푼다(안 풀면 도구 결과를 받고도 또 도구를 부르도록 강제당해 최종 답을 못 한다)
                 Tool t = byName.get(name);
+                final boolean brokenCall = turn.brokenCallIds.contains(fc.optString("id"));
+                if (!brokenCall && t != null) args = unwrapInputArg(t, args);      // 서버가 평문 인자를 {"input": "..."} 로 감싸 보낸 경우 실제 인자 이름으로 푼다
                 boolean repeated = recent.size() >= REPEAT_LIMIT;
                 for (int k = 1; repeated && k <= REPEAT_LIMIT; k++) if (!recent.get(recent.size() - k).equals(sig)) repeated = false;
                 if (repeated) {
                     result = "경고: 같은 도구(" + name + ")를 같은 인자로 " + REPEAT_LIMIT + "번 연속 불렀어요. 같은 결과만 나와요. "
                             + "다른 도구나 다른 인자로 바꿔서 시도하거나, 지금까지 알아낸 것으로 사용자에게 답하세요.";
                     if (obs != null) obs.onNote("같은 방법이 반복돼서 다른 방법을 찾아요");
-                } else if (t == null) result = "오류: 알 수 없는 도구 '" + name + "'";
+                } else if (brokenCall) {
+                    // 응답이 토큰 한도 등으로 끊겨 인자가 깨졌다: 빈 인자로 실행하면 엉뚱한 결과가 나오니 실행하지 않고 모델에게 알려 다시 부르게 한다
+                    result = "오류: 도구 '" + name + "' 호출의 인자가 중간에 끊겨서 실행하지 않았어요. 인자를 짧게 줄여서 같은 도구를 다시 부르세요(긴 내용은 여러 번에 나눠서).";
+                    if (obs != null) obs.onNote("응답이 중간에 끊겨 '" + name + "' 을(를) 실행하지 않았어요");
+                } else if (t == null) result = "오류: '" + name + "' 라는 도구는 없어요. 사용할 수 있는 도구: " + String.join(", ", allNames) + ". 이 중에서 알맞은 것을 골라 다시 부르세요.";
                 else {
                     try { result = t.run(args); }
                     catch (Throwable e) { result = "오류: " + e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage()); }
@@ -617,6 +697,12 @@ public class GeminiClient {
             }
             history.add(new Message("user", responses));
             if (cancelled) break;
+            if (brokenStreak >= BROKEN_LIMIT) {
+                // 응답이 두 번 연속 중간에 끊겼다: 같은 길이를 또 요구하면 또 끊기므로 40번 반복하지 않고 사용자에게 알리고 끝낸다
+                stoppedNotice = "응답이 길어서 중간에 끊겨 도구를 실행하지 못했어요. 내용을 더 짧게 나눠서 다시 말씀해 주시겠어요?";
+                if (obs != null) obs.onNote("응답이 두 번 연속 끊겨서 여기서 멈춰요");
+                return all.toString();
+            }
             if (round == maxRounds - 1 && obs != null) obs.onNote("도구를 " + maxRounds + "번 써서 여기서 마무리해요");
         }
         return all.toString();
@@ -629,6 +715,8 @@ public class GeminiClient {
         void onNote(String message);
         /** 서버로 요청을 보내고 응답을 기다리는 동안 true(생각 풍선의 '생각중...'), 첫 조각이 오거나 끝나면 false. */
         void onWait(boolean waiting);
+        /** 서버가 분리해 준 추론(reasoning_content). 생각 풍선에 한국어 그대로 보인다. 기본은 무시. */
+        default void onReasoning(String text) { }
     }
 
     /** 같은 도구를 같은 인자로 이만큼 연속 부르면 '다른 방법을 써라' 고 알린다(무한 반복 방지). */

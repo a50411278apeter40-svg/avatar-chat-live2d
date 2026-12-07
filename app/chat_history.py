@@ -159,6 +159,42 @@ def _clean_fake_call(m: BaseMessage) -> BaseMessage:
     return m
 
 
+def _label_tool_results(msgs: List[BaseMessage]) -> List[BaseMessage]:
+    """도구 결과(ToolMessage) 앞에 '다음은 이름 에 인자=값 를 넣어 실행한 결과예요.' 를 붙인 사본을 돌려준다(저장된 기록은 바꾸지 않는다).
+    서버는 tool_call_id·name 을 모델에 넘기지 않아, 도구를 동시에 여러 개(또는 같은 도구를 인자만 바꿔) 부르면 결과가 어느 호출의 것인지 모델이 순서로만 짐작한다.
+    괄호·대괄호를 쓰지 않는 평문이라 모델이 따라 말해도 도구 호출 글로 오인되지 않는다. 결과가 이미지 등 리스트면 첫 글자 파트 앞에만 붙인다."""
+    calls = {}
+    for m in msgs:
+        if isinstance(m, AIMessage):
+            for c in (getattr(m, "tool_calls", None) or []):
+                calls[c.get("id")] = (c.get("name", ""), c.get("args") or {})
+    out: List[BaseMessage] = []
+    for m in msgs:
+        if isinstance(m, ToolMessage) and m.tool_call_id in calls and m.name != "_unlabeled":
+            name, args = calls[m.tool_call_id]
+            parts = []
+            for k, v in args.items():
+                t = str(v).replace("\n", " ")
+                parts.append(f"{k}={t[:40] + '…' if len(t) > 40 else t}")
+            label = "다음은 " + name + (" 에 " + ", ".join(parts) if parts else "") + " 를 넣어 실행한 결과예요.\n"
+            c = m.content
+            if isinstance(c, str):
+                if not c.startswith("다음은 "):
+                    m = ToolMessage(content=label + c, tool_call_id=m.tool_call_id, name=m.name)
+            elif isinstance(c, list) and c:
+                nc, done = [], False
+                for part in c:
+                    if not done and isinstance(part, dict) and part.get("type") == "text":
+                        nc.append({**part, "text": label + str(part.get("text", ""))}); done = True
+                    elif not done and isinstance(part, str):
+                        nc.append(label + part); done = True
+                    else:
+                        nc.append(part)
+                m = ToolMessage(content=nc, tool_call_id=m.tool_call_id, name=m.name)
+        out.append(m)
+    return out
+
+
 class ChatHistory:
     def __init__(self, folder: Path, summarizer: Optional[Callable[[str, str], str]] = None):
         """summarizer(이전요약, 새로 요약할 대화 텍스트) -> 새 요약문"""
@@ -259,7 +295,7 @@ class ChatHistory:
     # ---- 모델 입력
     def for_model(self) -> List[BaseMessage]:
         with self.lock:
-            msgs = [_clean_fake_call(m) for m in self.messages]
+            msgs = _label_tool_results([_clean_fake_call(m) for m in self.messages])
             if self.summary:
                 head = [HumanMessage(content=SUMMARY_PREFIX + self.summary),
                         AIMessage(content="네, 이전 대화 내용을 기억하고 있어요.")]
