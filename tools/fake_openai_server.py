@@ -60,6 +60,15 @@ class H(BaseHTTPRequestHandler):
             w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_miss", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path": "a.txt"}'}}]})))
             w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
         lu = json.dumps(last_user, ensure_ascii=False)
+        if "NUDGE_MODE" in lu and body.get("tools"):
+            # 마지막 사용자 메시지 끝의 '도구를 직접 호출하세요' 지시를 보면 도구를 부르고, 없으면 생각만 한다(지시의 효과를 본다). 도구 결과가 오면 값을 말한다.
+            if has_tool_result:
+                res = [m for m in msgs if m.get("role") == "tool"][-1].get("content", "")
+                w.write(sse(chunk({"content": "지금은 " + str(res).split("\n")[-1][:40] + " 이에요."}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            if "도구를 직접 호출해서" in lu:
+                w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_nd", "type": "function", "function": {"name": "datetime_info", "arguments": '{"action": "now"}'}}]})))
+                w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
+            w.write(sse(chunk({"content": "[think:datetime_info 를 써야겠다.]"}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
         if "SRV_PARALLEL" in lu and body.get("tools"):
             # 서버가 도구를 동시에 둘 부른다(서울·부산 날씨 흉내: 같은 도구 다른 인자). 결과가 오면 두 값을 구분해 답한다
             if has_tool_result:

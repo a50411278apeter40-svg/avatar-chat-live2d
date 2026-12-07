@@ -66,6 +66,30 @@ def _keep_reasoning_content():
 _keep_reasoning_content()
 
 
+TOOL_NUDGE = "(이 질문은 {tool} 도구를 직접 호출해서 그 결과로만 답하세요. 도구를 부르기 전에는 답하지 마세요.)"
+
+
+def _with_tool_nudge(msgs, tool_name: str):
+    """서버로 보내는 메시지 목록의 마지막 사용자 메시지 끝에 도구 호출 지시 한 줄을 붙인 사본을 돌려준다(원본·저장 기록은 그대로)."""
+    try:
+        out = list(msgs)
+        for i in range(len(out) - 1, -1, -1):
+            m = out[i]
+            if isinstance(m, HumanMessage):
+                nudge = TOOL_NUDGE.format(tool=tool_name)
+                c = m.content
+                if isinstance(c, str):
+                    out[i] = HumanMessage(content=c + "\n" + nudge)
+                elif isinstance(c, list):
+                    out[i] = HumanMessage(content=list(c) + [{"type": "text", "text": nudge}])
+                break
+            if isinstance(m, ToolMessage):          # 이미 도구 결과가 있으면 붙이지 않는다
+                break
+        return out
+    except Exception:
+        return msgs
+
+
 def _unwrap_input_arg(tool, args: dict) -> dict:
     """서버(normalize_arguments)는 모델이 JSON 이 아닌 평문을 인자로 쓰면 {"input": "<원문>"} 으로 감싼다.
     도구가 'input' 인자를 모르면 그 값을 도구의 첫 필수 인자(없으면 첫 글자 인자)로 옮긴다. 이미 알맞게 채워졌으면 건드리지 않는다."""
@@ -443,6 +467,10 @@ class AvatarAgent:
 
         for _round in range(MAX_TOOL_ROUNDS + 1):
             msgs = [self.system] + self.chat.for_model() + scratch
+            # 시각·계산·날씨·기기 상태처럼 도구로만 정확히 알 수 있는 질문은, 서버로 보내는 마지막 사용자 메시지 끝에 '도구를 직접 부르라'는 한 줄을 붙인다.
+            # 서버의 tool_choice 지시는 시스템 메시지 맨 끝 영어 한 줄이라 긴 시스템 프롬프트에 묻히므로, 모델이 가장 강하게 반응하는 마지막 사용자 메시지에도 둔다. 저장되는 대화에는 남지 않는다.
+            if forced_tool and not tool_used[0]:
+                msgs = _with_tool_nudge(msgs, forced_tool)
             # 시각·계산·날씨·기기 상태처럼 도구로만 정확히 알 수 있는 질문은 서버의 tool_choice 로 그 도구를 강제한다(도구를 안 부르고 지어내는 것을 막는다).
             # 이번 질문에서 도구 결과가 이미 나왔으면 모델이 다음 단계를 고르게 둔다.
             # 질문에 맞는 도구만 보낸다(작은 모델은 도구 정의가 수십 개면 헷갈려 도구를 안 부르고 지어낸다). 도구가 이미 실행됐거나
@@ -514,23 +542,6 @@ class AvatarAgent:
                 scratch.append(AIMessage(content=final.content, tool_calls=[]))
                 scratch.append(HumanMessage(content=FAKE_CALL_NOTICE if mimic else PLAN_ONLY_NOTICE))
                 continue                                   # 같은 단계를 다시 요청한다
-            # 시각·날짜 질문이면, 모델이 호출을 못 냈어도 앱이 datetime_info 를 대신 실행해 결과를 준다(자동 재요청이 아니다: 모델에게 다시 시키지 않고 앱이 직접 한다).
-            # 이 도구는 인자 없이도(now) 안전하게 실행되는 것만 대상이다. 계산·날씨는 식·도시를 잘못 뽑으면 틀린 값을 주므로 하지 않는다.
-            if faked and not tool_used[0] and forced_tool == "datetime_info" and "datetime_info" in self._tool_map:
-                release(True)                              # 모델의 글은 말하지 않고 생각 풍선에만 보인다
-                thought("note", "모델이 도구를 못 불러서 앱이 대신 현재 시각을 확인했어요")
-                call = {"name": "datetime_info", "args": {"action": "now"}, "id": f"app_{int(time.time()*1000)}", "type": "tool_call"}
-                thought("act", describe_call("datetime_info", {"action": "now"}))
-                try:
-                    res = self._tool_map["datetime_info"].invoke({"action": "now"})
-                except Exception as e:
-                    res = f"도구 오류: {e}"
-                content = str(res)
-                thought("observe", summarize_result("datetime_info", content))
-                tool_used[0] = True
-                self.chat.add(AIMessage(content="", tool_calls=[call]))
-                self.chat.add(ToolMessage(content=content, tool_call_id=call["id"], name="datetime_info"))
-                continue                                   # 결과를 가지고 모델이 최종 답을 한다(도구가 실행됐으니 강제는 풀린다)
             if faked:                                      # 자동 재요청은 하지 않는다. 사용자가 빈 화면만 보지 않게 한 문장만 말하고 끝낸다(생각은 풍선에 이미 보였다)
                 release(True)
                 say(Segment(text="도구를 쓰려다 실행하지 못했어요. 한 번 더 말씀해 주시겠어요?"))
