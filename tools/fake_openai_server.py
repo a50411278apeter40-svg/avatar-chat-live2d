@@ -121,6 +121,10 @@ class H(BaseHTTPRequestHandler):
                 res_now = [str(m.get("content")) for m in msgs[idx2 + 1:] if m.get("role") == "user" and str(m.get("content")).startswith("도구 결과:")]
                 if not res_now: tc(("datetime_info", {"action": "now"}) if nth % 2 == 1 else ("calculator", {"expression": "2+2"}))
                 else: say(f"{nth}번째 답: " + res_now[-1].split("\n")[-1][:20])
+            elif "TXT_THINKCALL" in q:          # 새 프롬프트가 가르치는 형태: [think:한국어 추론] 바로 뒤에 <tool_call>. 생각은 풍선, 호출은 실행, 말로는 안 샌다
+                if step == 0: tc(("datetime_info", {"action": "now"}), lead="[think:현재 시각은 내가 모르니 datetime_info 로 확인해야 한다]")
+                elif step == 1: tc(("calculator", {"expression": "1+1"}), lead="[think:시각을 알았으니 계산도 해 보자]")
+                else: say("[think:충분하다][expr:happy]지금은 " + results[0].split("\n")[-1][:16] + " 이고 계산은 2예요.")
             elif "TXT_NONE" in q:               # 도구가 필요 없는 대화
                 say("안녕하세요! 반가워요.")
             elif "TXT_UNKNOWN" in q:            # 없는 도구

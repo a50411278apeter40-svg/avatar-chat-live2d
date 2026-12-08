@@ -101,6 +101,13 @@ chk(all(nb == 2 and na == 1 and any("번째 답" in t for t in sd) for nb, na, s
 mt = [b.get("max_completion_tokens") or b.get("max_tokens") for b in bd]
 chk(all(mt) and min(mt) >= 2000, f"max_tokens 가 없거나 작음 {mt}")
 
+# 15) 새 프롬프트가 가르치는 형태: [think:추론]<tool_call>…</tool_call> 연속 2번 → 최종. 생각은 풍선에, 호출은 실행, 말에는 [think:]·호출 글자가 안 샌다
+ag, said, th, bd = run("TXT_THINKCALL 시각 확인하고 계산"); show("15 [think:]+호출 연속", said, th, bd)
+chk(len(bd) == 3 and len(acts(th)) == 2, f"15: 요청 3·호출 2 여야 함 {len(bd)},{len(acts(th))}")
+chk(sum(1 for k, t in th if k == "think") >= 2, f"15: 호출 앞 생각이 풍선으로 안 감 {th}")
+chk(any("지금은" in t and "계산은 2" in t for t in said), f"15: 최종 답 {said}")
+chk(not any("think" in t.lower() or "tool_call" in t or "[" in t or "{" in t for t in said), f"15: 말에 생각·호출 글자가 샘 {said}")
+
 # 저장 기록: 짝(AIMessage.tool_calls + ToolMessage)은 그대로, 라벨·프로토콜 변환이 저장에 안 남는다
 ag, said, th, bd = run("TXT_TIME 지금 몇 시야")
 kinds = [type(m).__name__ + ("+calls" if getattr(m, "tool_calls", None) else "") for m in ag.chat.messages]

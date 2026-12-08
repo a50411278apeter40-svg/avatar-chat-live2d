@@ -80,6 +80,11 @@ public class TextProto {
         chk(r.think.toString().contains("datetime_info") && said(r, "지금은"), "11: 추론이 풍선으로 안 가거나 답이 없음 " + r.think + r.said);
         r = run("TXT_RC 지금 몇 시야"); show("12 reasoning_content", r);
         chk(r.think.toString().contains("reason:시각을 물었으니"), "12: reasoning_content 가 풍선에 안 나옴 " + r.think);
+        r = run("TXT_THINKCALL 시각 확인하고 계산"); show("15 [think:]+호출 연속", r);
+        chk(r.reqs == 3 && r.acts.size() == 2, "15: 요청 3·호출 2 여야 함 " + r.reqs + " " + r.acts);
+        { int th = 0; for (String x : r.think) if (x.startsWith("think:")) th++; chk(th >= 2, "15: 호출 앞 생각이 풍선으로 안 감 " + r.think); }
+        chk(said(r, "지금은") && said(r, "계산은 2"), "15: 최종 답 " + r.said);
+        for (String x : r.said) chk(!x.toLowerCase().contains("think") && !x.contains("tool_call") && !x.contains("[") && !x.contains("{"), "15: 말에 생각·호출 글자가 샘 " + x);
         // 14 후속 질문 3턴
         GeminiClient c = new GeminiClient("m"); List<GeminiClient.Message> h = new ArrayList<>(); List<Tool> tl = tools(); List<String> outs = new ArrayList<>();
         for (String q : new String[]{"TXT_FOLLOW 지금 몇 시야", "TXT_FOLLOW 2+2 는", "TXT_FOLLOW 또 시간"}) {
