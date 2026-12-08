@@ -14,6 +14,12 @@ import java.util.zip.GZIPInputStream;
 final class Http {
     private Http() { }
     static final String UA_MOBILE = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    /**
+     * 앱 이름을 밝힌 User-Agent. OSM Nominatim 은 Chrome 을 사칭하면서 HTTP/1.1 로 오는 요청을 가짜 브라우저로 보고 629 오류로 거부한다(진짜 Chrome 은 HTTP/2 를 쓴다).
+     * HttpURLConnection 은 HTTP/1.1 뿐이라 UA_DESKTOP 으로 보내면 '서울 날씨' 같은 한글 지명 검색이 안드로이드에서만 실패했다(curl --http1.1 로 재현, 앱 이름을 밝히면 200).
+     * OSM 이용 정책도 식별 가능한 UA 를 요구한다.
+     */
+    static final String UA_APP = "Mozilla/5.0 (Linux; Android 14) AvatarChat/1.0";
     static final String UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     static String enc(String s) { try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; } }

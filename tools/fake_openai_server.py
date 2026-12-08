@@ -60,6 +60,77 @@ class H(BaseHTTPRequestHandler):
             w.write(sse(chunk({"tool_calls": [{"index": 0, "id": "call_miss", "type": "function", "function": {"name": "read_file", "arguments": '{"file_path": "a.txt"}'}}]})))
             w.write(sse(chunk({}, "tool_calls"))); w.write(b"data: [DONE]\n\n"); w.flush(); return
         lu = json.dumps(last_user, ensure_ascii=False)
+        if "TXT_" in json.dumps(msgs, ensure_ascii=False):
+            # 새 프로토콜(글 속 <tool_call>): 서버로 tools 를 보내면 안 되고, 시스템 프롬프트에 도구 목록과 호출 규칙이 있어야 하며, 호출 결과는 role:tool 이 아니라 user 메시지('도구 결과:')로 온다.
+            # 이 모드는 실서버 모델처럼 그 규칙이 지켜졌을 때만 호출을 낸다(어기면 실서버처럼 빈 응답).
+            sys_txt = "".join(str(m.get("content")) for m in msgs if m.get("role") == "system")
+            proto_ok = (not body.get("tools")) and "<tool_call>" in sys_txt and "- datetime_info(" in sys_txt and not any(m.get("role") == "tool" for m in msgs) \
+                and not any(m.get("tool_calls") for m in msgs)
+            def say(t):
+                for i in range(0, len(t), 3): w.write(sse(chunk({"content": t[i:i + 3]}))); w.flush()
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush()
+            def tc(*calls, lead=""):
+                t = lead + "".join('<tool_call>' + json.dumps({"name": n, "arguments": a}, ensure_ascii=False) + '</tool_call>' for n, a in calls)
+                for i in range(0, len(t), 4): w.write(sse(chunk({"content": t[i:i + 4]}))); w.flush()
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush()
+            if not proto_ok:
+                w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush(); return       # 실서버처럼 빈 응답
+            last = str(msgs[-1].get("content"))
+            users = [m for m in msgs if m.get("role") == "user"]
+            results = [str(m.get("content")) for m in users if str(m.get("content")).startswith("도구 결과:")]
+            q = next((str(m.get("content")) for m in users if "TXT_" in str(m.get("content"))), "")
+            step = len(results)
+            if "TXT_TIME" in q:
+                if step == 0: tc(("datetime_info", {"action": "now"}), lead="")
+                else: say("지금은 " + results[-1].split("\n")[-1][:30] + " 이에요.")
+            elif "TXT_CHAIN" in q:              # 날씨 → 파일 저장(결과를 보고 다음 호출) → 최종
+                if step == 0: tc(("weather", {"place": "서울"}))
+                elif step == 1: tc(("text_stats", {"text": results[-1].split("\n")[-1]}))
+                else: say("두 단계를 마쳤어요: " + results[0].split("\n")[-1][:20])
+            elif "TXT_PAR" in q:                # 동시 2개
+                if step == 0: tc(("text_stats", {"text": "서울"}), ("text_stats", {"text": "부산"}))
+                else:
+                    ok = ("서울" in results[-1]) and ("부산" in results[-1]) and results[-1].index("서울") < results[-1].index("부산")
+                    say("둘 다 확인했어요." if ok else "결과가 뒤섞였어요.")
+            elif "TXT_STR" in q:                # arguments 가 문자열(실서버에서 본 형태)
+                if step == 0: w.write(sse(chunk({"content": '<tool_call>{"name": "calculator", "arguments": "12.5*8+3"}</tool_call>'}))); w.write(sse(chunk({}, "stop"))); w.write(b"data: [DONE]\n\n"); w.flush()
+                else: say("계산 결과 " + results[-1].split("\n")[-1][:20])
+            elif "TXT_CUT" in q:                # 토큰 한도로 호출이 끊김(닫는 태그 없음)
+                w.write(sse(chunk({"content": '<tool_call>{"name": "write_file", "arguments": {"file_path": "a.txt", "content": "긴 내'}))); w.write(sse(chunk({}, "length"))); w.write(b"data: [DONE]\n\n"); w.flush()
+            elif "TXT_LEAD" in q:               # 호출 앞에 군말
+                if step == 0: tc(("datetime_info", {"action": "now"}), lead="확인해 볼게요. ")
+                else: say("확인했어요.")
+            elif "TXT_IGNORE" in q:             # 모델이 지시를 무시하고 '써야겠다'는 생각만 함(실서버에서 본 증상). 앱은 대신 실행·재요청을 하면 안 된다
+                say("[think:datetime_info 를 now 로 써야겠다.]")
+            elif "TXT_NUDGE" in q:              # 마지막 사용자 메시지 끝의 '직접 호출' 지시가 있을 때만 호출한다(지시의 효과)
+                if step == 0 and "도구를 직접 호출해서" in last: tc(("datetime_info", {"action": "now"}))
+                elif step == 0: say("[think:datetime_info 를 써야겠다.]")
+                else: say("지금은 " + results[-1].split("\n")[-1][:30] + " 이에요.")
+            elif "TXT_REASON" in q:             # 호출 앞에 평문 추론(말로 새면 안 된다)
+                if step == 0: tc(("datetime_info", {"action": "now"}), lead="현재 시간을 물었으니 datetime_info 도구를 써서 확인해야겠어요. ")
+                else: say("지금은 " + results[-1].split("\n")[-1][:30] + " 이에요.")
+            elif "TXT_RC" in q:                 # 서버가 reasoning_content 로 추론을 분리해 보냄
+                if step == 0:
+                    w.write(sse(chunk({"reasoning_content": "시각을 물었으니 datetime_info 를 써야 한다."}))); w.flush()
+                    tc(("datetime_info", {"action": "now"}))
+                else: say("지금은 " + results[-1].split("\n")[-1][:30] + " 이에요.")
+            elif "TXT_FOLLOW" in q:             # 같은 대화의 후속 질문: 질문마다 도구를 새로 부른다(이전 턴의 호출·결과가 기록에 섞여 있어도)
+                nth = len([u for u in users if "TXT_FOLLOW" in str(u.get("content"))])
+                after = [m for m in users if "TXT_FOLLOW" in str(m.get("content"))][-1]
+                idx2 = msgs.index(after)
+                res_now = [str(m.get("content")) for m in msgs[idx2 + 1:] if m.get("role") == "user" and str(m.get("content")).startswith("도구 결과:")]
+                if not res_now: tc(("datetime_info", {"action": "now"}) if nth % 2 == 1 else ("calculator", {"expression": "2+2"}))
+                else: say(f"{nth}번째 답: " + res_now[-1].split("\n")[-1][:20])
+            elif "TXT_NONE" in q:               # 도구가 필요 없는 대화
+                say("안녕하세요! 반가워요.")
+            elif "TXT_UNKNOWN" in q:            # 없는 도구
+                if step == 0: tc(("get_current_time", {}))
+                elif step == 1 and "사용할 수 있는" in results[-1]: tc(("datetime_info", {"action": "now"}))      # 목록 안내를 보고 실제 도구로 고쳐 부른다
+                elif step >= 2 and "2026" in results[-1]: say("확인했어요.")
+                else: say("실패했어요.")
+            else:
+                say("TXT 시나리오 없음")
+            return
         if "NUDGE_MODE" in lu and body.get("tools"):
             # 마지막 사용자 메시지 끝의 '도구를 직접 호출하세요' 지시를 보면 도구를 부르고, 없으면 생각만 한다(지시의 효과를 본다). 도구 결과가 오면 값을 말한다.
             if has_tool_result:

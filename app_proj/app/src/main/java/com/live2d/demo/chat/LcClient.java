@@ -16,7 +16,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
-import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.AudioContent;
 import dev.langchain4j.data.message.ChatMessage;
@@ -36,8 +35,6 @@ import dev.langchain4j.http.client.sse.ServerSentEventListener;
 import dev.langchain4j.http.client.sse.ServerSentEventParser;
 import dev.langchain4j.http.client.okhttp.OkHttpClientBuilder;
 import dev.langchain4j.model.chat.request.ChatRequest;
-import dev.langchain4j.model.chat.request.json.JsonObjectSchema;
-import dev.langchain4j.model.chat.request.json.JsonRawSchema;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.PartialThinking;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
@@ -137,30 +134,6 @@ final class LcClient {
         }
     }
 
-    /** 앱 도구(JSON Schema) → LangChain4j 도구 명세. 스키마는 원문 그대로 넘긴다(변환 중 훼손 방지). */
-    static List<ToolSpecification> toSpecs(List<Tool> tools) {
-        List<ToolSpecification> out = new ArrayList<>();
-        if (tools == null) return out;
-        for (Tool t : tools) {
-            ToolSpecification.Builder b = ToolSpecification.builder().name(t.name()).description(t.description());
-            JSONObject p = t.parameters();
-            JSONObject props = p == null ? null : p.optJSONObject("properties");
-            if (props != null && props.length() > 0) {
-                JsonObjectSchema.Builder ob = JsonObjectSchema.builder();
-                java.util.Iterator<String> it = props.keys();
-                while (it.hasNext()) {
-                    String k = it.next();
-                    ob.addProperty(k, JsonRawSchema.builder().schema(props.optJSONObject(k).toString()).build());
-                }
-                JSONArray req = p.optJSONArray("required");
-                if (req != null && req.length() > 0) { List<String> r = new ArrayList<>(); for (int i = 0; i < req.length(); i++) r.add(req.optString(i)); ob.required(r); }
-                b.parameters(ob.build());
-            }
-            out.add(b.build());
-        }
-        return out;
-    }
-
     // ---------------------------------------------------------------- 서버 형식 맞춤(오디오)
 
     /** 요청 본문의 input_audio 블록을 서버가 읽는 audio_url(data URI) 로 바꿔 보내는 HttpClient 래퍼. */
@@ -225,22 +198,15 @@ final class LcClient {
     // ---------------------------------------------------------------- 한 번의 요청
 
     /** 한 번의 서버 요청. 글 조각은 l.onToken 으로, 추론은 반환 Turn.reasoning 으로 돌려준다. 오류는 IOException(한국어). */
-    GeminiClient.Turn stream(JSONArray openAiMessages, List<Tool> tools, String forcedTool, int maxTokens, GeminiClient.Listener l) throws IOException {
+    GeminiClient.Turn stream(JSONArray openAiMessages, List<Tool> tools, int maxTokens, GeminiClient.Listener l) throws IOException {
         cancelled = false;
         final StringBuilder text = new StringBuilder(), reasoning = new StringBuilder();
+        final ToolText.Filter filter = new ToolText.Filter();
         CompletableFuture<ChatResponse> done = new CompletableFuture<>();
         try {
             Map<String, Object> extra = new HashMap<>();
             Map<String, Object> kw = new HashMap<>(); kw.put("enable_thinking", false);
             extra.put("chat_template_kwargs", kw);                                      // 이 서버는 reasoning_effort 가 아니라 이 필드로 thinking 을 끈다
-            if (forcedTool != null) {                                                    // 특정 도구 강제(표준 ToolChoice 는 AUTO/REQUIRED/NONE 뿐이라 요청 본문에 직접 넣는다)
-                if ("required".equals(forcedTool)) extra.put("tool_choice", "required");
-                else {
-                    Map<String, Object> fn = new HashMap<>(); fn.put("name", forcedTool);
-                    Map<String, Object> tc = new HashMap<>(); tc.put("type", "function"); tc.put("function", fn);
-                    extra.put("tool_choice", tc);
-                }
-            }
             OpenAiChatRequestParameters params = OpenAiChatRequestParameters.builder()
                     .maxCompletionTokens(maxTokens).customParameters(extra).build();
             OpenAiStreamingChatModel m = OpenAiStreamingChatModel.builder()
@@ -248,15 +214,16 @@ final class LcClient {
                     .baseUrl(baseUrl).apiKey(apiKey).modelName(model)
                     .temperature(0.9).returnThinking(true)
                     .timeout(Duration.ofMillis(300000)).build();
+            // 서버의 네이티브 도구 호출은 실서버 시험에서 같은 요청 5번 모두 tool_calls 가 비었다. 도구는 시스템 프롬프트에 글로 적고 모델이 <tool_call> 글로 부르게 한다(서버로 tools 를 보내지 않는다).
             ChatRequest req = ChatRequest.builder()
                     .messages(toLcMessages(openAiMessages))
-                    .toolSpecifications(toSpecs(tools))
                     .parameters(params).build();
             m.chat(req, new StreamingChatResponseHandler() {
                 @Override public void onPartialResponse(String p) {
                     if (cancelled || p == null || p.isEmpty()) return;
-                    text.append(p);
-                    if (l != null) l.onToken(p);
+                    text.append(p);                                  // 원문(호출 블록 포함)은 따로 모은다
+                    String spoken = filter.feed(p);                  // 호출 블록은 말·TTS 로 새지 않는다
+                    if (!spoken.isEmpty() && l != null) l.onToken(spoken);
                 }
                 @Override public void onPartialThinking(PartialThinking t) { if (t != null && t.text() != null) reasoning.append(t.text()); }
                 @Override public void onPartialResponse(dev.langchain4j.model.chat.response.PartialResponse pr, dev.langchain4j.model.chat.response.PartialResponseContext ctx) {
@@ -274,7 +241,9 @@ final class LcClient {
             try { r = done.get(310, TimeUnit.SECONDS); }
             catch (TimeoutException e) { cancel(); throw new IOException("AI 서버 응답이 너무 오래 걸려요. 서버가 깨어나는 중일 수 있으니 잠시 뒤에 다시 말해 주세요."); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); cancel(); throw new IOException("요청이 취소됐어요."); }
-            return toTurn(r, text.toString(), reasoning.toString());
+            String tail = filter.flush();
+            if (!tail.isEmpty() && l != null) l.onToken(tail);       // 조각 경계에 걸려 있던 블록 밖 꼬리
+            return toTurn(r, text.toString(), reasoning.toString(), tools, filter.dangling);
         } catch (ExecutionException e) {
             throw mapError(e.getCause() == null ? e : e.getCause());
         } catch (JSONException e) {
@@ -286,35 +255,45 @@ final class LcClient {
         }
     }
 
-    private static GeminiClient.Turn toTurn(ChatResponse r, String streamedText, String streamedReasoning) throws IOException {
+    private static GeminiClient.Turn toTurn(ChatResponse r, String streamedText, String streamedReasoning, List<Tool> tools, String dangling) throws IOException {
         try {
             AiMessage ai = r.aiMessage();
-            String text = streamedText.isEmpty() && ai != null && ai.text() != null ? ai.text() : streamedText;
+            String raw = streamedText.isEmpty() && ai != null && ai.text() != null ? ai.text() : streamedText;
+            ToolText.Parsed parsed = ToolText.parse(raw, tools);
+            boolean cut = parsed.broken || (dangling != null && !dangling.isEmpty());
+            String fr = r.finishReason() == null ? "" : r.finishReason().name();
+            boolean lengthStop = "LENGTH".equals(fr);
+            // 말 글은 호출 블록(닫히지 않은 꼬리 포함)을 뺀 나머지다. 호출 블록은 저장 대화에도 글로 남기지 않는다(호출은 functionCall 파트로 따로 저장).
+            String text = ToolText.strip(raw);
             JSONArray parts = new JSONArray();
             if (!text.isEmpty()) parts.put(new JSONObject().put("text", text));
             List<JSONObject> calls = new ArrayList<>();
             java.util.Set<String> broken = new java.util.HashSet<>();
             int n = 0;
-            if (ai != null && ai.hasToolExecutionRequests()) for (ToolExecutionRequest t : ai.toolExecutionRequests()) {
-                if (t.name() == null || t.name().isEmpty()) continue;
-                JSONObject args; boolean bad = false;
-                String a = t.arguments() == null ? "" : t.arguments().trim();
-                try { args = a.isEmpty() ? new JSONObject() : new JSONObject(a); }
-                catch (JSONException e) { args = new JSONObject(); bad = true; }          // 빈 인자로 속여 실행하지 않는다: 호출 쪽이 모델에게 '인자가 깨졌다'고 알린다
-                String id = t.id() == null || t.id().isEmpty() ? "call_" + (++n) + "_" + t.name() : t.id();
-                if (bad) broken.add(id);
-                JSONObject fc = new JSONObject().put("name", t.name()).put("args", args).put("id", id);
+            long stamp = System.currentTimeMillis();
+            for (ToolText.Call c : parsed.calls) {
+                String id = "txt_" + stamp + "_" + (n++);
+                JSONObject fc = new JSONObject().put("name", c.name).put("args", c.args).put("id", id);
                 parts.put(new JSONObject().put("functionCall", fc));
                 calls.add(fc);
+                if (cut || lengthStop) broken.add(id);       // 토큰 한도로 끊긴 응답의 호출은 앞 블록이 멀쩡해 보여도 믿을 수 없다(실행하지 않고 모델에 알린다)
+            }
+            if (calls.isEmpty() && (cut || (lengthStop && raw.toLowerCase(java.util.Locale.ROOT).contains(ToolText.OPEN)))) {
+                // 호출 블록이 잘려 하나도 뽑지 못했다: 잘린 글을 말로 하지 않고, 잘린 호출의 이름만 모델에게 알려 다시 부르게 한다(연속 두 번이면 루프가 멈추고 사용자에게 알린다)
+                java.util.regex.Matcher nm = java.util.regex.Pattern.compile("\"name\"\\s*:\\s*\"([^\"]+)\"").matcher(dangling != null && !dangling.isEmpty() ? dangling : raw);
+                String name = nm.find() ? nm.group(1) : "unknown";
+                String id = "txt_" + stamp + "_cut";
+                JSONObject fc = new JSONObject().put("name", name).put("args", new JSONObject()).put("id", id);
+                parts.put(new JSONObject().put("functionCall", fc));
+                calls.add(fc);
+                broken.add(id);
             }
             GeminiClient.Turn turn = new GeminiClient.Turn(text, parts);
             turn.calls.addAll(calls);
             String reasoning = streamedReasoning.isEmpty() && ai != null && ai.thinking() != null ? ai.thinking() : streamedReasoning;
             turn.reasoning = reasoning == null ? "" : reasoning;
-            String fr = r.finishReason() == null ? "" : r.finishReason().name();
-            turn.finishReason = "LENGTH".equals(fr) ? "length" : ("TOOL_EXECUTION".equals(fr) ? "tool_calls" : "stop".toLowerCase());
+            turn.finishReason = lengthStop ? "length" : (calls.isEmpty() ? "stop" : "tool_calls");
             turn.brokenCallIds.addAll(broken);
-            if ("length".equals(turn.finishReason)) for (JSONObject fc : calls) turn.brokenCallIds.add(fc.optString("id"));   // 토큰 한도로 끊긴 응답의 호출은 믿을 수 없다
             return turn;
         } catch (JSONException e) { throw new IOException("응답 정리 실패: " + e.getMessage()); }
     }

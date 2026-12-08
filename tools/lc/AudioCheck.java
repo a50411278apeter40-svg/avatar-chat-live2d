@@ -10,6 +10,6 @@ public class AudioCheck { public static void main(String[] a) throws Exception {
     h.add(new GeminiClient.Message("user", parts));
     JSONArray msgs = GeminiClient.requestMessages("시스템", h, new ArrayList<>());
     GeminiClient.baseUrl = "http://127.0.0.1:8765/v1";
-    GeminiClient.Turn t = new LcClient(GeminiClient.baseUrl, "1234", "m").stream(msgs, new ArrayList<>(), null, 2048, null);
+    GeminiClient.Turn t = new LcClient(GeminiClient.baseUrl, "1234", "m").stream(msgs, new ArrayList<>(), 2048, null);
     System.out.println("응답 글: " + t.text);
 } }

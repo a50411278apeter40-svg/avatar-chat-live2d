@@ -640,7 +640,7 @@ public final class MoreTools {
 
     static double[] geocode(String place, String[] nameOut) throws Exception {
         try {   // 한글 지명은 Open-Meteo 지오코딩이 못 찾으므로 OSM Nominatim 을 먼저 쓴다
-            Http.Resp r = Http.get("https://nominatim.openstreetmap.org/search?q=" + Http.enc(place) + "&format=json&limit=1&accept-language=ko", Http.UA_DESKTOP, null, 12000);
+            Http.Resp r = Http.get("https://nominatim.openstreetmap.org/search?q=" + Http.enc(place) + "&format=json&limit=1&accept-language=ko", Http.UA_APP, null, 12000);
             Object[] g = parseNominatim(r.body);
             if (g != null) { nameOut[0] = (String) g[0]; return new double[]{(Double) g[1], (Double) g[2]}; }
         } catch (Exception ignore) { }

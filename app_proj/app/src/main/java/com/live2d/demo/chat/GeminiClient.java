@@ -249,10 +249,68 @@ public class GeminiClient {
      * 서버의 tool_choice 지시는 시스템 메시지 맨 끝 영어 한 줄이라 긴 시스템 프롬프트에 묻히므로 모델이 가장 강하게 반응하는 마지막 사용자 메시지에도 둔다. 저장되는 대화(history)에는 남지 않는다.
      */
     static JSONArray requestMessages(String systemPrompt, List<Message> history, List<Tool> tools) throws JSONException {
-        JSONArray msgsArr = toOpenAiMessages(systemPrompt, history);
+        // 도구 목록과 호출 규칙을 시스템 프롬프트 끝에 글로 적는다(서버로 tools 를 보내지 않는다).
+        JSONArray msgsArr = toTextProtocol(toOpenAiMessages(systemPrompt + ToolText.systemAddendum(tools), history));
         String nudgeTool = forcedToolFor(history, tools);
         if (nudgeTool != null) addToolNudge(msgsArr, nudgeTool);
         return msgsArr;
+    }
+
+    /**
+     * 서버로 보낼 글 프로토콜로 바꾼다(저장 대화는 그대로).
+     * - assistant.tool_calls → 같은 호출을 &lt;tool_call&gt; 글로 쓴 assistant(tool_calls 없음)
+     * - 연속한 role:tool → 하나의 user 메시지('도구 결과: ...'). 서버가 role:tool 을 불안정하게 처리해(결과를 무시하고 지어냄) 글로 주고받는다.
+     * 결과 앞의 '다음은 ... 실행한 결과예요.' 라벨은 'X 에 인자=값 를 넣어 실행한 결과:' 로 대체된다(같은 정보).
+     */
+    static JSONArray toTextProtocol(JSONArray in) throws JSONException {
+        JSONArray out = new JSONArray();
+        java.util.Map<String, String[]> callOf = new java.util.HashMap<>();      // 호출 id → {이름, 인자 요약}
+        for (int i = 0; i < in.length(); ) {
+            JSONObject m = in.getJSONObject(i);
+            String role = m.optString("role");
+            JSONArray tcs = "assistant".equals(role) ? m.optJSONArray("tool_calls") : null;
+            if (tcs != null && tcs.length() > 0) {
+                List<JSONObject> calls = new java.util.ArrayList<>();
+                for (int k = 0; k < tcs.length(); k++) {
+                    JSONObject tc = tcs.getJSONObject(k), fn = tc.getJSONObject("function");
+                    JSONObject args;
+                    try { args = new JSONObject(fn.optString("arguments", "{}")); } catch (JSONException e) { args = new JSONObject(); }
+                    calls.add(new JSONObject().put("name", fn.optString("name")).put("args", args));
+                    callOf.put(tc.optString("id"), new String[]{fn.optString("name"), argSummary(args)});
+                }
+                String lead = m.isNull("content") ? "" : m.optString("content", "");
+                out.put(new JSONObject().put("role", "assistant").put("content", ToolText.callsToText(calls, lead)));
+                i++;
+            } else if ("tool".equals(role)) {
+                List<String[]> results = new java.util.ArrayList<>();
+                while (i < in.length() && "tool".equals(in.getJSONObject(i).optString("role"))) {
+                    JSONObject t = in.getJSONObject(i);
+                    String[] c = callOf.get(t.optString("tool_call_id"));
+                    String body = t.optString("content");
+                    int nl = body.indexOf('\n');
+                    if (body.startsWith("다음은 ") && nl > 0) body = body.substring(nl + 1);       // 라벨은 머리말에 새로 쓴다
+                    results.add(new String[]{c == null ? "도구" : c[0], c == null ? "" : c[1], body});
+                    i++;
+                }
+                out.put(new JSONObject().put("role", "user").put("content", ToolText.resultMessage(results)));
+            } else {
+                out.put(m);
+                i++;
+            }
+        }
+        return out;
+    }
+
+    /** 'k=v, k=v' 한 줄 요약(긴 값은 줄임). */
+    static String argSummary(JSONObject args) {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Iterator<String> it = args.keys(); it.hasNext(); ) {
+            String k = it.next(); String v = String.valueOf(args.opt(k)).replace("\n", " ");
+            if (v.length() > 40) v = v.substring(0, 40) + "…";
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(k).append("=").append(v);
+        }
+        return sb.toString();
     }
 
     /** 서버로 보내는 메시지 배열의 마지막 사용자 메시지 끝에 도구 호출 지시 한 줄을 붙인다(도구 결과가 이미 오면 붙이지 않는다). */
@@ -378,7 +436,7 @@ public class GeminiClient {
             JSONArray msgs;
             try { msgs = toOpenAiMessages(systemPrompt, history); }
             catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
-            return c.stream(msgs, null, null, MAX_TOKENS, l).text;
+            return c.stream(msgs, null, MAX_TOKENS, l).text;
         } finally {
             lc = null;
         }
@@ -423,9 +481,7 @@ public class GeminiClient {
             JSONArray msgs;
             try { msgs = requestMessages(systemPrompt, history, tools); }
             catch (JSONException e) { throw new IOException("요청을 만들지 못했어요: " + e.getMessage()); }
-            String forced = forcedToolFor(history, tools);
-            if (retryForce != null) forced = retryForce;           // 재요청: 모델이 부르려던 도구를 지정하거나 'required'
-            return c.stream(msgs, tools, forced, MAX_TOKENS, l);
+            return c.stream(msgs, tools, MAX_TOKENS, l);
         } finally {
             lc = null;
         }

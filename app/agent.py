@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Callable, List, Optional
 
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_core.messages import (AIMessage, AIMessageChunk, BaseMessage,
                                      HumanMessage, SystemMessage, ToolMessage)
 from langchain_openai import ChatOpenAI
@@ -24,6 +25,7 @@ from extra_tools import build_extra_tools, SCREEN, work_dir
 from more_tools import build_more_tools
 from prompts import build_system_prompt
 from stream_parser import tool_named_in, Segment, StreamParser, strip_tags, required_tool_for
+from tool_text import ToolCallFilter, parse_tool_calls, system_addendum, to_text_protocol
 from tool_select import select_tool_names, recent_tool_names, is_followup
 
 DEFAULT_MODEL = MODEL
@@ -220,11 +222,16 @@ class AvatarAgent:
         # 대화용 아바타라 깊은 추론이 필요 없다. '생각' 단계를 최소로 줄여 첫 글자가 나오기까지의 지연을 줄인다.
         llm = self._make_llm(model, temperature, streaming=True)
         self._llm_base = llm
-        self.llm = llm.bind_tools(self._tools)
+        # 서버(HF Space)의 네이티브 도구 호출은 실서버 시험에서 같은 요청 5번 모두 추론만 하고 tool_calls 가 비어 왔다(서버 파싱 불안정).
+        # 도구 목록을 시스템 프롬프트에 적고 '<tool_call>{...}</tool_call>' 글로 내게 하면 49개 전체 도구로 8/8, 연속 호출도 성공했다(LangChain 텍스트 ReAct 와 같은 원리).
+        # 그래서 서버로는 tools 를 보내지 않는다(bind_tools 안 함, 프롬프트도 짧아진다).
+        self.llm = llm
+        self._tool_defs = {t.name: (t.get_input_jsonschema() if hasattr(t, "get_input_jsonschema") else {}) for t in self._tools}
         self._forced_llms = {}                                # 필수 도구별로 tool_choice 를 지정한 바인딩(처음 쓸 때 만든다)
         # 요약 전용 모델(도구 없음, 낮은 온도)
         self._sum_llm = self._make_llm(model, 0.2, streaming=False)
-        self.system = SystemMessage(content=build_system_prompt(catalog.name, catalog.describe()))
+        _defs = [convert_to_openai_tool(t) for t in self._tools]
+        self.system = SystemMessage(content=build_system_prompt(catalog.name, catalog.describe()) + system_addendum(_defs))
         self.screen = SCREEN
 
     @staticmethod
@@ -380,17 +387,8 @@ class AvatarAgent:
             self._busy = False
 
     def _llm_for(self, question, forced_tool, extra=()):
-        """question 이 None 이면 전체 도구, 아니면 그 질문에 맞는 도구만 묶은 모델. forced_tool 이 있으면 tool_choice 로 강제한다.
-        extra: 직전 대화에서 쓰던 도구 이름들('다시 해 봐' 같은 후속 질문에서 그 도구가 사라지지 않게 함께 보낸다)."""
-        names = tuple(self._tool_map.keys()) if question is None else tuple(select_tool_names(question, self._tool_map.keys(), forced_tool, extra_names=extra))
-        key = (names, forced_tool)
-        hit = self._forced_llms.get(key)
-        if hit is None:
-            tools = [self._tool_map[n] for n in names]
-            llm = self._llm_base.bind_tools(tools, tool_choice=forced_tool) if forced_tool else self._llm_base.bind_tools(tools)      # forced_tool: 도구 이름(그 도구를 강제) 또는 "required"(아무 도구나 하나는 반드시 부른다)
-            hit = (llm, frozenset(names))
-            self._forced_llms[key] = hit
-        return hit                                           # (모델, 이 모델에 묶은 도구 이름 집합)
+        """서버로는 tools 를 보내지 않는다(도구 목록은 시스템 프롬프트에 있고 모델은 <tool_call> 글로 부른다). (모델, 도구 이름 집합) 형식은 호출부 호환용으로 유지한다."""
+        return self._llm_base, frozenset(self._tool_map.keys())
 
     def _stream_reply(self, user_text, on_segment, on_token, atts, on_thought=None) -> str:
         self._wait_summary()                           # 요약 중이면 끝날 때까지 잠깐 대기(기록 꼬임 방지)
@@ -466,7 +464,7 @@ class AvatarAgent:
         hit_limit = True
 
         for _round in range(MAX_TOOL_ROUNDS + 1):
-            msgs = [self.system] + self.chat.for_model() + scratch
+            msgs = to_text_protocol([self.system] + self.chat.for_model() + scratch)      # 서버는 role:tool 을 불안정하게 처리해(결과를 무시하고 지어냄) 호출·결과를 글로 주고받는다. 저장 기록은 그대로
             # 시각·계산·날씨·기기 상태처럼 도구로만 정확히 알 수 있는 질문은, 서버로 보내는 마지막 사용자 메시지 끝에 '도구를 직접 부르라'는 한 줄을 붙인다.
             # 서버의 tool_choice 지시는 시스템 메시지 맨 끝 영어 한 줄이라 긴 시스템 프롬프트에 묻히므로, 모델이 가장 강하게 반응하는 마지막 사용자 메시지에도 둔다. 저장되는 대화에는 남지 않는다.
             if forced_tool and not tool_used[0]:
@@ -482,6 +480,8 @@ class AvatarAgent:
             stream_open[0] = False; hold_since[0] = 0.0
             turn_count["think"] = 0; turn_count["say"] = 0
             final: Optional[AIMessageChunk] = None
+            tcf = ToolCallFilter()                          # <tool_call> 블록을 걷어내 모은다(말·생각 파서에는 블록 밖 글만 간다)
+            raw_text: List[str] = []
             thought("wait_start", "")                       # 서버로 요청을 보냈다: 응답이 올 때까지 생각 풍선에 '생각중...'
             waiting = True
             try:
@@ -495,13 +495,16 @@ class AvatarAgent:
                     final = chunk if final is None else final + chunk
                     t = _text_of(chunk)
                     if t:
+                        raw_text.append(t)
+                        t = tcf.feed(t)                     # 호출 블록은 말·TTS 로 새지 않는다
+                    if t:
                         if on_token:
                             on_token(t)
                         for seg in self._parser.feed(t):
                             emit(seg)
                     # 보류 상한: 이만큼 기다려도 도구 호출이 없으면 말로 풀고, 이번 응답은 더 보류하지 않는다(진짜 스트리밍 서버)
                     if held and not stream_open[0] and hold_since[0] and time.monotonic() - hold_since[0] >= HOLD_LIMIT_S:
-                        if not (getattr(final, "tool_calls", None) or getattr(final, "tool_call_chunks", None)):
+                        if not (tcf.blocks or tcf._inside or getattr(final, "tool_calls", None) or getattr(final, "tool_call_chunks", None)):
                             stream_open[0] = True
                             release(False)
             finally:
@@ -510,14 +513,27 @@ class AvatarAgent:
             if self._cancel.is_set() or final is None:
                 break
 
-            calls = getattr(final, "tool_calls", None) or []
+            tail = tcf.flush()
+            if tail:                                        # 블록 밖 남은 글(조각 경계에 걸려 있던 꼬리)
+                if on_token:
+                    on_token(tail)
+                for seg in self._parser.feed(tail):
+                    emit(seg)
+            parsed_calls, text_broken = parse_tool_calls("".join(raw_text), self._tool_defs)
+            calls = [{"name": c["name"], "args": c["args"], "id": f"txt_{int(time.time() * 1000)}_{i}", "type": "tool_call"} for i, c in enumerate(parsed_calls)]
+            if tcf.dangling:                                # 닫히지 않은 <tool_call> 이 남았다: 토큰 한도로 끊긴 호출이라 실행하지 않는다
+                text_broken = True
             rc = (getattr(final, "additional_kwargs", None) or {}).get("reasoning_content")
             if isinstance(rc, str) and rc.strip():
                 thought("think", rc.strip())               # 서버가 정제해 준 추론을 버리지 않고 생각 풍선에 보인다
             finish = (getattr(final, "response_metadata", None) or {}).get("finish_reason")
-            truncated = (finish == "length")               # 토큰 한도로 응답이 끊겼다: 이 응답의 도구 호출 인자는 믿을 수 없다(LangChain 이 잘린 JSON 을 그럴듯하게 보정해 돌려준다)
-            if calls and truncated:
+            truncated = (finish == "length") or text_broken      # 토큰 한도로 응답이 끊겼다(끊긴 호출은 글에서도 판정한다): 이 응답의 도구 호출 인자는 믿을 수 없다(LangChain 이 잘린 JSON 을 그럴듯하게 보정해 돌려준다)
+            if truncated and (calls or tcf.dangling or text_broken):
                 broken_streak += 1
+                if not calls:
+                    # 호출 블록이 잘려 하나도 뽑지 못했다: 잘린 글을 말로 하지 않고, 잘린 호출 이름만 모델에게 알려 다시 부르게 한다(연속 BROKEN_LIMIT 번이면 아래에서 멈춘다)
+                    nm = re.search(r'"name"\s*:\s*"([^"]+)"', tcf.dangling or "".join(raw_text))
+                    calls = [{"name": (nm.group(1) if nm else "unknown"), "args": {}, "id": f"txt_{int(time.time() * 1000)}_cut", "type": "tool_call"}]
             else:
                 broken_streak = 0
             if SELECT_TOOLS and calls and sent and not send_all[0] and any(c.get("name") not in sent for c in calls):      # 선별을 끄면 보낸 목록이 곧 전체라 '목록 밖' 판정이 없다(없는 도구를 지어 부른 것일 뿐이라 같은 요청을 또 보내지 않는다)
