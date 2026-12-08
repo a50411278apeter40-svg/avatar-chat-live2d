@@ -148,6 +148,35 @@ public class MainActivity extends Activity {
     private WebView browser;
     private FrameLayout browserPanel;
     private FrameLayout rootLayout;
+    private boolean splitOn = false;                       // 브라우저가 열려 화면이 위·아래로 나뉘어 있는가
+    /** 말풍선 위쪽 여백. 전체 화면은 상태바·노치를 피하려 48dp, 분할 시 AI 영역은 브라우저 바로 아래라 상태바가 없어 8dp(좁은 영역에서 생각 풍선 공간을 확보). */
+    private int bubbleTopMargin() { return dp(splitOn ? 8 : 48); }
+
+    /**
+     * 말풍선 위치. 전체 화면: 아바타 머리 위(맨 위). 분할(아래 절반): 머리 위 공간이 절반으로 줄어 말풍선이 2줄만 돼도 생각 풍선이 들어갈 곳이 없어지므로
+     * (계산: 360x800dp 에서 말풍선 2줄이면 생각 풍선 최대 높이 36dp < 56dp), 말풍선을 아바타 아래·입력창 바로 위로 옮겨 머리 위 공간을 생각 풍선이 독점하게 한다.
+     * 이 앱의 아바타는 가슴 위만 보이고 그 아래는 비어 있어 말풍선이 얼굴을 가리지 않는다.
+     */
+    private void layoutBubble() {
+        if (bubble == null || !(bubble.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams bpl = (FrameLayout.LayoutParams) bubble.getLayoutParams();
+        int gravity = splitOn ? (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL) : (Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        int top = splitOn ? 0 : dp(48);
+        int bottom = splitOn ? dp(8) + (bottomBar == null ? dp(100) : Math.max(bottomBar.getHeight(), dp(60))) : 0;   // 입력창(칩·입력줄·버튼줄) 바로 위
+        if (bpl.gravity != gravity || bpl.topMargin != top || bpl.bottomMargin != bottom) {
+            bpl.gravity = gravity; bpl.topMargin = top; bpl.bottomMargin = bottom;
+            bubble.setLayoutParams(bpl);
+        }
+        bubble.setTranslationY(splitOn ? -imeHeight : 0);    // 키보드가 올라오면 입력창과 함께 올라간다
+        // 분할 중에는 말풍선이 위로 자라 얼굴을 가릴 수 있으니 영역에 맞춰 줄 수를 제한하고 넘치는 글은 …로 줄인다(전체 글은 음성·대화 기록으로 확인). 전체 화면은 예전 9줄.
+        int lines = 9;
+        if (splitOn && rootLayout != null && rootLayout.getHeight() > 0) {
+            lines = com.live2d.demo.chat.SplitLayout.maxBubbleLines(rootLayout.getHeight(), bottomBar == null || bottomBar.getHeight() <= 0 ? dp(110) : bottomBar.getHeight(),
+                    Math.max(1, Math.round(bubble.getTextSize() * 1.25f)), bubble.getPaddingTop() + bubble.getPaddingBottom(), dp(8));
+        }
+        bubble.setMaxLines(lines);
+        bubble.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    }
     private static final int REQ_MIC = 71;
     private static final int REQ_PICK = 73;
     private final java.util.List<org.json.JSONObject> pending = new java.util.ArrayList<>();   // 보낼 첨부 파일(아직 안 보냄)
@@ -183,7 +212,8 @@ public class MainActivity extends Activity {
         else { topY = 0.302f * sh; botY = 0.711f * sh; cx = 0.531f * sw; }
         float modelH = botY - topY;
         float eyeY = topY + modelH * com.live2d.demo.chat.HeadLayout.HEAD_CENTER_K;
-        int bubbleBottom = (bubble != null && bubble.getVisibility() == View.VISIBLE && bubble.getHeight() > 0) ? bubble.getBottom() : dp(48);
+        // 분할 중에는 말풍선이 아바타 아래에 있어 머리 위 공간을 쓰지 않는다 → 맨 위 여백만 뺀다
+        int bubbleBottom = (!splitOn && bubble != null && bubble.getVisibility() == View.VISIBLE && bubble.getHeight() > 0) ? bubble.getBottom() : bubbleTopMargin();
         int sideMargin = dp(8);
         int maxW = sw - sideMargin * 2;
         thoughtView.setTailDown(true, cx - sideMargin);
@@ -286,6 +316,12 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         root.addView(bottom, barLp);
         bottomBar = bottom;
+        // 입력창 높이가 변하면(칩 줄이 나타나거나 입력이 여러 줄이 되면) 분할 중에는 그 위에 붙은 말풍선 위치·줄 수 제한도 다시 맞춘다
+        bottom.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or2, int ob) {
+                if (splitOn && (b - t) != (ob - ot)) layoutBubble();
+            }
+        });
         installKeyboardInsets(root, bottom);
         attachBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { pickFiles(); } });
         chatsBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openConversations(); } });
@@ -394,6 +430,7 @@ public class MainActivity extends Activity {
         if (h == imeHeight) return;
         imeHeight = h;
         bottom.setTranslationY(-h);                           // 입력줄을 키보드 위로 올린다(레이아웃을 다시 짜지 않아 깜빡임이 없다)
+        if (splitOn && bubble != null) bubble.setTranslationY(-h);   // 분할 중 말풍선은 입력창 위에 붙어 있으니 같이 올라간다
         placeThoughtAtHead();                                 // 풍선 위치도 다시 맞춘다
     }
 
@@ -597,8 +634,43 @@ public class MainActivity extends Activity {
     private BrowserTools.Host browserHost() {
         return new BrowserTools.Host() {
             public WebView webView() { return ensureBrowser(); }
-            public void showBrowser(boolean visible) { if (browserPanel != null) browserPanel.setVisibility(visible ? View.VISIBLE : View.GONE); else if (visible) { ensureBrowser(); browserPanel.setVisibility(View.VISIBLE); } }
+            public void showBrowser(boolean visible) { setBrowserVisible(visible); }
         };
+    }
+
+    /**
+     * 브라우저를 보이거나 숨긴다. 보이면 화면을 위·아래 반반으로 나눈다:
+     * 위 절반 = 브라우저, 아래 절반 = AI(아바타 + 말풍선·생각 풍선 + 입력창 전체, 가려지거나 잘리지 않고 절반 크기로 줄어든다).
+     * 아바타 GLSurfaceView 와 채팅 UI(root)를 같은 아래 절반 영역에 맞추면 말풍선·생각 풍선·머리 위치·키보드 계산이 모두 그 영역 안에서 그대로 맞는다
+     * (네이티브는 surface 크기가 바뀌면 OnSurfaceChanged 로 투영을 다시 잡아 모델 전체가 항상 보이게 그린다).
+     */
+    private void setBrowserVisible(boolean visible) {
+        if (visible) ensureBrowser();
+        if (browserPanel == null) return;
+        browserPanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        applySplit(visible);
+    }
+
+    /** 위 절반을 브라우저에 내주고 AI 영역을 아래 절반으로 줄이거나(on) 원래대로 되돌린다(off). 고정 픽셀이 아니라 부모 높이 기준이라 분할 화면·가로 모드에서도 맞는다. */
+    private void applySplit(boolean on) {
+        if (rootLayout == null || !(rootLayout.getParent() instanceof FrameLayout)) return;
+        final FrameLayout content = (FrameLayout) rootLayout.getParent();
+        final int h = content.getHeight() > 0 ? content.getHeight() : getResources().getDisplayMetrics().heightPixels;
+        final com.live2d.demo.chat.SplitLayout sl = com.live2d.demo.chat.SplitLayout.of(h, on);
+        splitOn = on;
+        layoutBubble();                                                                                // 말풍선을 분할 상태에 맞는 자리로
+        if (browserPanel != null && browserPanel.getLayoutParams() != null) {
+            FrameLayout.LayoutParams bl = (FrameLayout.LayoutParams) browserPanel.getLayoutParams();
+            int bh = on ? sl.browserH : com.live2d.demo.chat.SplitLayout.of(h, true).browserH;     // 닫혀 있어도 다음에 열 때 맞는 높이를 미리 둔다
+            if (bl.height != bh) { bl.height = bh; browserPanel.setLayoutParams(bl); }
+        }
+        for (View v : new View[]{glSurfaceView, rootLayout}) {
+            if (v == null || !(v.getLayoutParams() instanceof FrameLayout.LayoutParams)) continue;
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+            if (lp.topMargin != sl.aiTop) { lp.topMargin = sl.aiTop; v.setLayoutParams(lp); }
+        }
+        // 영역이 바뀌었으니 생각 풍선 위치를 새 크기 기준으로 다시 잡는다(레이아웃이 끝난 뒤)
+        rootLayout.post(new Runnable() { @Override public void run() { placeThoughtAtHead(); } });
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -612,11 +684,19 @@ public class MainActivity extends Activity {
         browser.setWebViewClient(new WebViewClient());
         browserPanel.addView(browser, new FrameLayout.LayoutParams(-1, -1));
         Button close = new Button(this); close.setText("닫기"); close.setAllCaps(false);
-        close.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { browserPanel.setVisibility(View.GONE); } });
+        close.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { setBrowserVisible(false); } });
         browserPanel.addView(close, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END));
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, (int) (getResources().getDisplayMetrics().heightPixels * 0.62), Gravity.TOP);
-        lp.bottomMargin = dp(60);
-        rootLayout.addView(browserPanel, lp);
+        // root 안이 아니라 root 의 부모(Activity 콘텐츠)에 붙인다: root 는 아래 절반으로 옮겨지므로 그 안에 있으면 같이 내려가 버린다.
+        // GL·root 보다 나중에 붙여 같은 위쪽 영역에서 가장 위에 오게 하되, 두 뷰는 아래 절반으로 물러나 있어 겹치지 않는다.
+        int h;
+        if (rootLayout.getParent() instanceof FrameLayout) {
+            FrameLayout content = (FrameLayout) rootLayout.getParent();
+            h = content.getHeight() > 0 ? content.getHeight() : getResources().getDisplayMetrics().heightPixels;
+            content.addView(browserPanel, new FrameLayout.LayoutParams(-1, com.live2d.demo.chat.SplitLayout.of(h, true).browserH, Gravity.TOP));
+        } else {                                     // 예상 밖 구조: 분할은 못 하지만 브라우저는 예전처럼 root 위에 띄워 기능은 잃지 않는다
+            h = getResources().getDisplayMetrics().heightPixels;
+            rootLayout.addView(browserPanel, new FrameLayout.LayoutParams(-1, (int) (h * 0.62), Gravity.TOP));
+        }
         browserPanel.setVisibility(View.GONE);
         return browser;
     }
